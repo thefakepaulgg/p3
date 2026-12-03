@@ -1,8 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import type { AssistantMessage, Message, ToolResultMessage, UserMessage } from "@earendil-works/pi-ai";
 import {
+  buildToollessPromptBlocks,
   getTrailingUserMessages,
   getTurnContinuation,
+  isToollessOneShotContext,
   userMessagesToAcpPrompt,
 } from "./messages.ts";
 
@@ -76,6 +78,47 @@ describe("antigravity-acp message continuation", () => {
     expect(cont.toolResults.map((r) => r.toolCallId)).toEqual(["call_1"]);
     expect(cont.steerMessages.map((m) => m.content)).toEqual([
       "[subagent-a] completed while tool ran",
+    ]);
+  });
+
+  test("identifies tool-less single-turn utility contexts such as compaction summarization", () => {
+    expect(
+      isToollessOneShotContext({
+        messages: [userMsg("<conversation>...</conversation>")],
+      }),
+    ).toBe(true);
+
+    expect(
+      isToollessOneShotContext({
+        tools: [],
+        messages: [userMsg("Summarize this")],
+      }),
+    ).toBe(true);
+
+    expect(
+      isToollessOneShotContext({
+        tools: [{ name: "subagent", description: "run", parameters: {} as never }],
+        messages: [userMsg("normal coding prompt")],
+      }),
+    ).toBe(false);
+
+    expect(
+      isToollessOneShotContext({
+        messages: [userMsg("turn 1"), assistantMsg(), userMsg("turn 2")],
+      }),
+    ).toBe(false);
+  });
+
+  test("prepends custom systemPrompt inline for tool-less one-shot prompts", () => {
+    const blocks = buildToollessPromptBlocks({
+      systemPrompt: "You are a summarization assistant.",
+      messages: [userMsg("<conversation>hi</conversation>")],
+    });
+
+    expect(blocks).toEqual([
+      { type: "text", text: "You are a summarization assistant." },
+      { type: "text", text: "\n\n" },
+      { type: "text", text: "<conversation>hi</conversation>" },
     ]);
   });
 });
