@@ -13,7 +13,6 @@ import {
   type TextContent,
   type ThinkingContent,
   type ToolCall,
-  type Usage,
 } from "@earendil-works/pi-ai";
 import type {
   ExtensionAPI,
@@ -40,10 +39,13 @@ import {
   type PendingPiToolCall,
 } from "./antigravity-acp/mcp-bridge.ts";
 import {
+  buildToollessPromptBlocks,
   getTrailingUserMessages,
   getTurnContinuation,
+  isToollessOneShotContext,
   userMessagesToAcpPrompt,
 } from "./antigravity-acp/messages.ts";
+import { emptyUsage, mapAcpUsage, mergePromptResults } from "./antigravity-acp/usage.ts";
 import {
   API_ID,
   PROVIDER_ID,
@@ -78,62 +80,11 @@ interface InFlightTurn {
   bufferedUpdates: AcpSessionUpdateEvent[];
   awaitingToolCallIds: Set<string>;
   queuedSteerPrompts: AcpPromptBlock[][];
+  contextUsedTokens?: number;
   accumulatedResult?: AcpPromptResult;
   finishedResult?: AcpPromptResult;
   finishedError?: Error;
   aborted: boolean;
-}
-
-function mergePromptResults(
-  prev: AcpPromptResult | undefined,
-  next: AcpPromptResult,
-): AcpPromptResult {
-  if (!prev?.usage) return next;
-  if (!next.usage) return { ...next, usage: prev.usage };
-  const a = prev.usage;
-  const b = next.usage;
-  return {
-    stopReason: next.stopReason ?? prev.stopReason,
-    usage: {
-      inputTokens: (a.inputTokens ?? 0) + (b.inputTokens ?? 0),
-      outputTokens: (a.outputTokens ?? 0) + (b.outputTokens ?? 0),
-      cachedReadTokens: (a.cachedReadTokens ?? 0) + (b.cachedReadTokens ?? 0),
-      cachedWriteTokens: (a.cachedWriteTokens ?? 0) + (b.cachedWriteTokens ?? 0),
-      ...(a.thoughtTokens !== undefined || b.thoughtTokens !== undefined
-        ? { thoughtTokens: (a.thoughtTokens ?? 0) + (b.thoughtTokens ?? 0) }
-        : {}),
-      totalTokens: (a.totalTokens ?? 0) + (b.totalTokens ?? 0),
-    },
-  };
-}
-
-function emptyUsage(): Usage {
-  return {
-    input: 0,
-    output: 0,
-    cacheRead: 0,
-    cacheWrite: 0,
-    totalTokens: 0,
-    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-  };
-}
-
-function mapAcpUsage(result: AcpPromptResult | undefined): Usage {
-  const u = result?.usage;
-  if (!u) return emptyUsage();
-  const input = u.inputTokens ?? 0;
-  const output = u.outputTokens ?? 0;
-  const cacheRead = u.cachedReadTokens ?? 0;
-  const cacheWrite = u.cachedWriteTokens ?? 0;
-  return {
-    input,
-    output,
-    cacheRead,
-    cacheWrite,
-    ...(typeof u.thoughtTokens === "number" ? { reasoning: u.thoughtTokens } : {}),
-    totalTokens: u.totalTokens ?? input + output,
-    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-  };
 }
 
 function createPartialMessage(model: Model<Api>, providerThinkingLevel?: string): AssistantMessage {
@@ -197,6 +148,7 @@ export default function antigravityAcp(pi: ExtensionAPI): void {
   let activeConfigOptions: AcpConfigOption[] | undefined;
   let lastToolFilter: BridgedToolFilterResult = { bridged: [], skipped: [], totalBytes: 0 };
   let activeTurn: InFlightTurn | undefined;
+  const ephemeralTurns = new Map<string, InFlightTurn>();
 
   function setStatus(text: string | undefined): void {
     if (!latestCtx?.hasUI) return;
@@ -279,13 +231,17 @@ export default function antigravityAcp(pi: ExtensionAPI): void {
     });
   }
 
-  function finishStreamSuccess(attached: AttachedStream, result: AcpPromptResult | undefined): void {
+  function finishStreamSuccess(
+    attached: AttachedStream,
+    result: AcpPromptResult | undefined,
+    contextUsedTokens?: number,
+  ): void {
     if (attached.ended) return;
     attached.ended = true;
     attached.abortCleanup?.();
     attached.abortCleanup = undefined;
     closeOpenBlock(attached);
-    attached.partial.usage = mapAcpUsage(result);
+    attached.partial.usage = mapAcpUsage(result, contextUsedTokens);
     const reason = result?.stopReason === "max_tokens" ? "length" : "stop";
     attached.partial.stopReason = reason;
     attached.stream.push({
@@ -365,14 +321,28 @@ export default function antigravityAcp(pi: ExtensionAPI): void {
     attached.stream.end();
   }
 
-  function applySessionUpdate(turn: InFlightTurn, event: AcpSessionUpdateEvent): void {
+  function applySessionUpdate(
+    turn: InFlightTurn,
+    event: AcpSessionUpdateEvent,
+    isEphemeral = false,
+  ): void {
     const u = event.update;
     if (u.sessionUpdate === "config_option_update" && Array.isArray(u.configOptions)) {
-      activeConfigOptions = u.configOptions;
+      if (!isEphemeral) {
+        activeConfigOptions = u.configOptions;
+      }
+      return;
+    }
+
+    if (u.sessionUpdate === "usage_update") {
+      if (typeof u.used === "number" && Number.isFinite(u.used) && u.used > 0) {
+        turn.contextUsedTokens = u.used;
+      }
       return;
     }
 
     if (u.sessionUpdate === "tool_call" || u.sessionUpdate === "tool_call_update") {
+      if (isEphemeral) return;
       const name = typeof u.name === "string" ? u.name : "";
       if (name && !name.startsWith(MCP_TOOL_PREFIX)) {
         const label = typeof u.title === "string" && u.title ? u.title : name;
@@ -406,8 +376,14 @@ export default function antigravityAcp(pi: ExtensionAPI): void {
   }
 
   acp.onSessionUpdate((event) => {
-    if (!activeTurn || event.sessionId !== activeTurn.acpSessionId) return;
-    applySessionUpdate(activeTurn, event);
+    if (activeTurn && event.sessionId === activeTurn.acpSessionId) {
+      applySessionUpdate(activeTurn, event, false);
+      return;
+    }
+    const ephemeralTurn = ephemeralTurns.get(event.sessionId);
+    if (ephemeralTurn) {
+      applySessionUpdate(ephemeralTurn, event, true);
+    }
   });
 
   acp.onPermissionRequest(async (req: AcpPermissionRequest) => {
@@ -415,6 +391,14 @@ export default function antigravityAcp(pi: ExtensionAPI): void {
     const options = req.options ?? [];
     const allowOpt = options.find((o) => o.kind === "allow_once" || o.kind === "allow_always");
     const denyOpt = options.find((o) => o.kind === "reject_once" || o.kind === "reject_always");
+
+    // Ephemeral tool-less sessions (e.g. Pi compaction summarization) must never
+    // execute tools, even when autoApproveNative is enabled.
+    if (req.sessionId && ephemeralTurns.has(req.sessionId)) {
+      return denyOpt
+        ? { outcome: { outcome: "selected", optionId: denyOpt.optionId } }
+        : { outcome: { outcome: "cancelled" } };
+    }
 
     // Always allow our own Pi MCP bridge calls inside ACP because Pi runs its own
     // native tool_call permission hooks when executing the tool.
@@ -589,9 +573,10 @@ export default function antigravityAcp(pi: ExtensionAPI): void {
       finishStreamError(attached, turn.aborted ? "aborted" : "error", err.message);
     } else if (turn.finishedResult) {
       const res = turn.finishedResult;
+      const contextUsedTokens = turn.contextUsedTokens;
       activeTurn = undefined;
       mcpBridge.setBatchListener(undefined);
-      finishStreamSuccess(attached, res);
+      finishStreamSuccess(attached, res, contextUsedTokens);
     }
 
     return attached;
@@ -611,18 +596,104 @@ export default function antigravityAcp(pi: ExtensionAPI): void {
   }
 
   function getActivePiTools(contextTools?: Context["tools"]) {
-    if (contextTools && contextTools.length > 0) {
-      return contextTools;
-    }
-    const activeNames = new Set(pi.getActiveTools());
-    return pi
-      .getAllTools()
-      .filter((t) => activeNames.has(t.name))
-      .map((t) => ({
-        name: t.name,
-        description: t.description,
-        parameters: t.parameters,
-      }));
+    // Respect explicit tool-less requests (undefined or empty array) instead of
+    // falling back to all active Pi tools, which would expose MCP tools during
+    // Pi compaction/summarization calls.
+    return contextTools ?? [];
+  }
+
+  function runToollessOneShot(
+    model: Model<Api>,
+    context: Context,
+    effort: string | undefined,
+    stream: AssistantMessageEventStream,
+    partial: AssistantMessage,
+    options?: SimpleStreamOptions,
+  ): AssistantMessageEventStream {
+    const attached: AttachedStream = {
+      stream,
+      partial,
+      openBlock: undefined,
+      abortCleanup: undefined,
+      ended: false,
+    };
+
+    void (async () => {
+      let sessionId: string | undefined;
+      try {
+        const cwd = latestCtx?.cwd || currentCwd || process.cwd();
+        const created = await acp.newSession(cwd, []);
+        sessionId = created.sessionId;
+
+        await acp.setConfigOption(sessionId, "model", model.id);
+        if (effort) {
+          try {
+            await acp.setConfigOption(sessionId, "thought_level", effort);
+          } catch {
+            // model may not support thought_level
+          }
+        }
+
+        let promptBlocks = buildToollessPromptBlocks(context);
+        if (options?.onPayload) {
+          const replacement = await options.onPayload(
+            { sessionId, model: model.id, thought_level: effort, mode: activeMode, prompt: promptBlocks },
+            model,
+          );
+          if (
+            replacement &&
+            typeof replacement === "object" &&
+            Array.isArray((replacement as { prompt?: unknown }).prompt)
+          ) {
+            promptBlocks = (replacement as { prompt: AcpPromptBlock[] }).prompt;
+          }
+        }
+
+        if (options?.signal?.aborted) {
+          finishStreamError(attached, "aborted", "Aborted by user.");
+          return;
+        }
+
+        const turn: InFlightTurn = {
+          acpSessionId: sessionId,
+          model,
+          attached,
+          bufferedUpdates: [],
+          awaitingToolCallIds: new Set(),
+          queuedSteerPrompts: [],
+          aborted: false,
+        };
+        ephemeralTurns.set(sessionId, turn);
+
+        if (options?.signal) {
+          const onAbort = () => {
+            turn.aborted = true;
+            if (sessionId) acp.cancel(sessionId);
+            finishStreamError(attached, "aborted", "Aborted by user.");
+          };
+          options.signal.addEventListener("abort", onAbort, { once: true });
+          attached.abortCleanup = () => options.signal?.removeEventListener("abort", onAbort);
+        }
+
+        const result = await acp.prompt(sessionId, promptBlocks);
+        if (turn.aborted) return;
+        finishStreamSuccess(attached, result, turn.contextUsedTokens);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        finishStreamError(
+          attached,
+          options?.signal?.aborted ? "aborted" : "error",
+          message,
+        );
+      } finally {
+        if (sessionId) {
+          ephemeralTurns.delete(sessionId);
+          void acp.closeSession(sessionId).catch(() => {});
+        }
+      }
+    })();
+
+    return stream;
   }
 
   function streamSimple(
@@ -658,7 +729,14 @@ export default function antigravityAcp(pi: ExtensionAPI): void {
       return stream;
     }
 
-    // Case 2: Brand-new user turn. Strict thin client: send ONLY the new trailing user
+    // Case 2: Tool-less one-shot utility calls (e.g. Pi compaction or branch
+    // summarization). Run in an isolated ephemeral ACP session with no MCP tools
+    // so summarization never emits tool calls or collides with the main session.
+    if (isToollessOneShotContext(context)) {
+      return runToollessOneShot(model, context, effort, stream, partial, options);
+    }
+
+    // Case 3: Brand-new user turn. Strict thin client: send ONLY the new trailing user
     // message(s) (including any queued subagent/notification messages) since the last turn.
     if (activeTurn) {
       abortActiveTurn("Superseded by a new user prompt.");
@@ -733,9 +811,10 @@ export default function antigravityAcp(pi: ExtensionAPI): void {
           }
           turn.finishedResult = turn.accumulatedResult;
           if (turn.attached && !turn.attached.ended) {
+            const contextUsedTokens = turn.contextUsedTokens;
             activeTurn = undefined;
             mcpBridge.setBatchListener(undefined);
-            finishStreamSuccess(turn.attached, turn.finishedResult);
+            finishStreamSuccess(turn.attached, turn.finishedResult, contextUsedTokens);
           }
         };
 
