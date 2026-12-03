@@ -13,9 +13,7 @@ import {
   type TextContent,
   type ThinkingContent,
   type ToolCall,
-  type ToolResultMessage,
   type Usage,
-  type UserMessage,
 } from "@earendil-works/pi-ai";
 import type {
   ExtensionAPI,
@@ -41,6 +39,11 @@ import {
   PiMcpToolBridge,
   type PendingPiToolCall,
 } from "./antigravity-acp/mcp-bridge.ts";
+import {
+  getTrailingUserMessages,
+  getTurnContinuation,
+  userMessagesToAcpPrompt,
+} from "./antigravity-acp/messages.ts";
 import {
   API_ID,
   PROVIDER_ID,
@@ -74,9 +77,34 @@ interface InFlightTurn {
   attached: AttachedStream | undefined;
   bufferedUpdates: AcpSessionUpdateEvent[];
   awaitingToolCallIds: Set<string>;
+  queuedSteerPrompts: AcpPromptBlock[][];
+  accumulatedResult?: AcpPromptResult;
   finishedResult?: AcpPromptResult;
   finishedError?: Error;
   aborted: boolean;
+}
+
+function mergePromptResults(
+  prev: AcpPromptResult | undefined,
+  next: AcpPromptResult,
+): AcpPromptResult {
+  if (!prev?.usage) return next;
+  if (!next.usage) return { ...next, usage: prev.usage };
+  const a = prev.usage;
+  const b = next.usage;
+  return {
+    stopReason: next.stopReason ?? prev.stopReason,
+    usage: {
+      inputTokens: (a.inputTokens ?? 0) + (b.inputTokens ?? 0),
+      outputTokens: (a.outputTokens ?? 0) + (b.outputTokens ?? 0),
+      cachedReadTokens: (a.cachedReadTokens ?? 0) + (b.cachedReadTokens ?? 0),
+      cachedWriteTokens: (a.cachedWriteTokens ?? 0) + (b.cachedWriteTokens ?? 0),
+      ...(a.thoughtTokens !== undefined || b.thoughtTokens !== undefined
+        ? { thoughtTokens: (a.thoughtTokens ?? 0) + (b.thoughtTokens ?? 0) }
+        : {}),
+      totalTokens: (a.totalTokens ?? 0) + (b.totalTokens ?? 0),
+    },
+  };
 }
 
 function emptyUsage(): Usage {
@@ -120,43 +148,6 @@ function createPartialMessage(model: Model<Api>, providerThinkingLevel?: string)
     stopReason: "stop",
     timestamp: Date.now(),
   };
-}
-
-function getTrailingToolResults(messages: readonly Message[]): ToolResultMessage[] {
-  const results: ToolResultMessage[] = [];
-  for (let i = messages.length - 1; i >= 0; i--) {
-    const msg = messages[i];
-    if (msg.role === "toolResult") {
-      results.push(msg);
-    } else {
-      break;
-    }
-  }
-  return results.reverse();
-}
-
-function getLatestUserMessage(messages: readonly Message[]): UserMessage | undefined {
-  for (let i = messages.length - 1; i >= 0; i--) {
-    if (messages[i].role === "user") {
-      return messages[i] as UserMessage;
-    }
-  }
-  return undefined;
-}
-
-function userMessageToAcpPrompt(msg: UserMessage): AcpPromptBlock[] {
-  if (typeof msg.content === "string") {
-    return [{ type: "text", text: msg.content }];
-  }
-  const blocks: AcpPromptBlock[] = [];
-  for (const part of msg.content) {
-    if (part.type === "text") {
-      blocks.push({ type: "text", text: part.text });
-    } else if (part.type === "image") {
-      blocks.push({ type: "image", data: part.data, mimeType: part.mimeType });
-    }
-  }
-  return blocks.length > 0 ? blocks : [{ type: "text", text: "" }];
 }
 
 function isExecutable(filePath: string): boolean {
@@ -647,29 +638,34 @@ export default function antigravityAcp(pi: ExtensionAPI): void {
     const effort = mapThinkingLevelToAcp(options?.reasoning, model.id, supportedEfforts);
     const partial = createPartialMessage(model, effort);
 
-    // Case 1: Pi is returning tool results for an in-flight ACP turn's MCP tool call(s).
-    const trailingResults = getTrailingToolResults(context.messages);
+    // Case 1: Pi is returning tool results for an in-flight ACP turn's MCP tool call(s),
+    // possibly followed by mid-turn steer notifications (e.g. a completed subagent).
+    const continuation = getTurnContinuation(context.messages);
     if (
       activeTurn &&
-      trailingResults.length > 0 &&
-      trailingResults.some((r) => activeTurn!.awaitingToolCallIds.has(r.toolCallId))
+      continuation.toolResults.length > 0 &&
+      continuation.toolResults.some((r) => activeTurn!.awaitingToolCallIds.has(r.toolCallId))
     ) {
       const turn = activeTurn;
-      for (const r of trailingResults) {
+      for (const r of continuation.toolResults) {
         turn.awaitingToolCallIds.delete(r.toolCallId);
       }
+      if (continuation.steerMessages.length > 0) {
+        turn.queuedSteerPrompts.push(userMessagesToAcpPrompt(continuation.steerMessages));
+      }
       attachStreamToTurn(turn, stream, partial, options?.signal);
-      mcpBridge.resolveToolResults(trailingResults);
+      mcpBridge.resolveToolResults(continuation.toolResults);
       return stream;
     }
 
-    // Case 2: Brand-new user turn. Strict thin client: send ONLY the latest user message.
+    // Case 2: Brand-new user turn. Strict thin client: send ONLY the new trailing user
+    // message(s) (including any queued subagent/notification messages) since the last turn.
     if (activeTurn) {
       abortActiveTurn("Superseded by a new user prompt.");
     }
 
-    const latestUser = getLatestUserMessage(context.messages);
-    if (!latestUser) {
+    const trailingUsers = getTrailingUserMessages(context.messages);
+    if (trailingUsers.length === 0) {
       finishStreamError(
         { stream, partial, openBlock: undefined, abortCleanup: undefined, ended: false },
         "error",
@@ -688,7 +684,7 @@ export default function antigravityAcp(pi: ExtensionAPI): void {
         const sessionId = await ensureAcpSession(cwd);
         await syncSessionOptions(sessionId, model.id, effort);
 
-        let promptBlocks = userMessageToAcpPrompt(latestUser);
+        let promptBlocks = userMessagesToAcpPrompt(trailingUsers);
         if (options?.onPayload) {
           const replacement = await options.onPayload(
             { sessionId, model: model.id, thought_level: effort, mode: activeMode, prompt: promptBlocks },
@@ -718,33 +714,42 @@ export default function antigravityAcp(pi: ExtensionAPI): void {
           attached: undefined,
           bufferedUpdates: [],
           awaitingToolCallIds: new Set(),
+          queuedSteerPrompts: [],
           aborted: false,
         };
         activeTurn = turn;
         attachStreamToTurn(turn, stream, partial, options?.signal);
 
-        acp
-          .prompt(sessionId, promptBlocks)
-          .then((result) => {
+        const runPromptChain = async (initialBlocks: AcpPromptBlock[]) => {
+          let nextBlocks: AcpPromptBlock[] | undefined = initialBlocks;
+          while (nextBlocks) {
+            const result = await acp.prompt(sessionId, nextBlocks);
             if (turn.aborted) return;
-            turn.finishedResult = result;
-            if (turn.attached && !turn.attached.ended) {
-              activeTurn = undefined;
-              mcpBridge.setBatchListener(undefined);
-              finishStreamSuccess(turn.attached, result);
+            turn.accumulatedResult = mergePromptResults(turn.accumulatedResult, result);
+            nextBlocks = turn.queuedSteerPrompts.shift();
+            if (nextBlocks && turn.attached && !turn.attached.ended) {
+              closeOpenBlock(turn.attached);
             }
-          })
-          .catch((error: unknown) => {
-            if (turn.aborted) return;
-            const err = error instanceof Error ? error : new Error(String(error));
-            turn.finishedError = err;
-            mcpBridge.abortAll(err.message);
-            if (turn.attached && !turn.attached.ended) {
-              activeTurn = undefined;
-              mcpBridge.setBatchListener(undefined);
-              finishStreamError(turn.attached, "error", err.message);
-            }
-          });
+          }
+          turn.finishedResult = turn.accumulatedResult;
+          if (turn.attached && !turn.attached.ended) {
+            activeTurn = undefined;
+            mcpBridge.setBatchListener(undefined);
+            finishStreamSuccess(turn.attached, turn.finishedResult);
+          }
+        };
+
+        runPromptChain(promptBlocks).catch((error: unknown) => {
+          if (turn.aborted) return;
+          const err = error instanceof Error ? error : new Error(String(error));
+          turn.finishedError = err;
+          mcpBridge.abortAll(err.message);
+          if (turn.attached && !turn.attached.ended) {
+            activeTurn = undefined;
+            mcpBridge.setBatchListener(undefined);
+            finishStreamError(turn.attached, "error", err.message);
+          }
+        });
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         finishStreamError(
