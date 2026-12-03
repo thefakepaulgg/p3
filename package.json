@@ -17,6 +17,7 @@
     "extensions": [
       "./extensions/advisor.ts",
       "./extensions/agent-grants.ts",
+      "./extensions/antigravity-acp.ts",
       "./extensions/bash-background.ts",
       "./extensions/cache-warming-identity.ts",
       "./extensions/claude-connectors.ts",
