@@ -40,6 +40,7 @@ import {
 } from "./antigravity-acp/mcp-bridge.ts";
 import {
   buildToollessPromptBlocks,
+  getContextTools,
   getTrailingUserMessages,
   getTurnContinuation,
   isToollessOneShotContext,
@@ -290,7 +291,7 @@ export default function antigravityAcp(pi: ExtensionAPI): void {
         type: "toolCall",
         id: call.toolCallId,
         name: call.toolName,
-        arguments: call.args,
+        arguments: call.args as ToolCall["arguments"],
       };
       attached.partial.content.push(toolCall);
       attached.stream.push({
@@ -595,11 +596,10 @@ export default function antigravityAcp(pi: ExtensionAPI): void {
     }
   }
 
-  function getActivePiTools(contextTools?: Context["tools"]) {
-    // Respect explicit tool-less requests (undefined or empty array) instead of
-    // falling back to all active Pi tools, which would expose MCP tools during
-    // Pi compaction/summarization calls.
-    return contextTools ?? [];
+  function getActivePiTools(context: Context) {
+    // Resolve active tools from normalized Pi 1.x transcript system messages (or
+    // legacy context.tools), returning [] for explicit tool-less requests.
+    return getContextTools(context);
   }
 
   function runToollessOneShot(
@@ -755,7 +755,7 @@ export default function antigravityAcp(pi: ExtensionAPI): void {
     void (async () => {
       try {
         config = loadConfig();
-        lastToolFilter = filterBridgedTools(getActivePiTools(context.tools), config);
+        lastToolFilter = filterBridgedTools(getActivePiTools(context), config);
         mcpBridge.setTools(lastToolFilter.bridged);
 
         const cwd = latestCtx?.cwd || currentCwd || process.cwd();
