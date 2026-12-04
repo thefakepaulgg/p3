@@ -12,6 +12,8 @@ export interface AntigravityAcpConfig {
   mode: AgyMode;
   autoApproveNative: boolean;
   bridgeMcpServers: boolean;
+  forwardSystemInstructions: boolean;
+  maxSystemInstructionsBytes: number;
   excludeTools: string[];
   includeTools?: string[];
   maxToolSchemaBytes: number;
@@ -41,6 +43,8 @@ export function loadConfig(): AntigravityAcpConfig {
     mode: "auto",
     autoApproveNative: false,
     bridgeMcpServers: true,
+    forwardSystemInstructions: true,
+    maxSystemInstructionsBytes: 16_000,
     excludeTools: [...DEFAULT_EXCLUDED_PI_TOOLS],
     maxToolSchemaBytes: 60_000,
   };
@@ -75,6 +79,18 @@ export function loadConfig(): AntigravityAcpConfig {
   const bridgeMcpServers =
     typeof obj.bridgeMcpServers === "boolean" ? obj.bridgeMcpServers : defaults.bridgeMcpServers;
 
+  const forwardSystemInstructions =
+    typeof obj.forwardSystemInstructions === "boolean"
+      ? obj.forwardSystemInstructions
+      : defaults.forwardSystemInstructions;
+
+  const maxSystemInstructionsBytes =
+    typeof obj.maxSystemInstructionsBytes === "number" &&
+    Number.isFinite(obj.maxSystemInstructionsBytes) &&
+    obj.maxSystemInstructionsBytes > 0
+      ? obj.maxSystemInstructionsBytes
+      : defaults.maxSystemInstructionsBytes;
+
   const excludeTools = Array.isArray(obj.excludeTools)
     ? obj.excludeTools.filter((v): v is string => typeof v === "string" && v.length > 0)
     : defaults.excludeTools;
@@ -93,6 +109,8 @@ export function loadConfig(): AntigravityAcpConfig {
     mode,
     autoApproveNative,
     bridgeMcpServers,
+    forwardSystemInstructions,
+    maxSystemInstructionsBytes,
     excludeTools,
     includeTools,
     maxToolSchemaBytes,

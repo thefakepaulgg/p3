@@ -146,3 +146,69 @@ export function buildToollessPromptBlocks(
     ...userBlocks,
   ];
 }
+
+export interface PiSystemPromptDeltaInput {
+  customPrompt?: string;
+  forceSystemPrompt?: string;
+  appendSystemPrompt?: string;
+  sections?: Record<string, string>;
+  toolGuidelines?: readonly string[];
+  omitMcpServersSection?: boolean;
+  maxBytes?: number;
+}
+
+/**
+ * Builds a compact `<pi_session_instructions>` block containing only the Pi-specific
+ * instruction delta (custom/appended system prompts, extension sections, and bridged
+ * tool `promptGuidelines`) without duplicating Pi's built-in file/shell boilerplate.
+ */
+export function buildPiSessionInstructions(input: PiSystemPromptDeltaInput): string | undefined {
+  const parts: string[] = [];
+
+  const custom = (input.forceSystemPrompt || input.customPrompt || "").trim();
+  if (custom) {
+    parts.push(custom);
+  }
+
+  const appended = (input.appendSystemPrompt || "").trim();
+  if (appended) {
+    parts.push(appended);
+  }
+
+  if (input.sections) {
+    for (const [tag, rawValue] of Object.entries(input.sections)) {
+      if (input.omitMcpServersSection && tag === "mcp_servers") continue;
+      const value = typeof rawValue === "string" ? rawValue.trim() : "";
+      if (!value) continue;
+      parts.push(`<${tag}>\n${value}\n</${tag}>`);
+    }
+  }
+
+  const guidelines = [
+    ...new Set(
+      (input.toolGuidelines ?? [])
+        .map((g) => g.trim())
+        .filter((g) => g.length > 0),
+    ),
+  ];
+  if (guidelines.length > 0) {
+    parts.push(
+      `Pi tool guidelines:\n${guidelines.map((g) => `- ${g}`).join("\n")}`,
+    );
+  }
+
+  if (parts.length === 0) return undefined;
+
+  let body = parts.join("\n\n");
+  const maxBytes = input.maxBytes ?? 16_000;
+  if (Buffer.byteLength(body, "utf8") > maxBytes) {
+    const suffix = "\n...[truncated]";
+    const budget = Math.max(0, maxBytes - Buffer.byteLength(suffix, "utf8"));
+    let truncated = Buffer.from(body, "utf8").subarray(0, budget).toString("utf8");
+    // Drop any trailing incomplete UTF-8 replacement character
+    truncated = truncated.replace(/\uFFFD+$/, "").trimEnd();
+    body = `${truncated}${suffix}`;
+  }
+
+  return `<pi_session_instructions>\n${body}\n</pi_session_instructions>`;
+}
