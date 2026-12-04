@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import type { AssistantMessage, Message, ToolResultMessage, UserMessage } from "@earendil-works/pi-ai";
 import {
   buildToollessPromptBlocks,
+  getContextTools,
   getTrailingUserMessages,
   getTurnContinuation,
   isToollessOneShotContext,
@@ -119,6 +120,52 @@ describe("antigravity-acp message continuation", () => {
       { type: "text", text: "You are a summarization assistant." },
       { type: "text", text: "\n\n" },
       { type: "text", text: "<conversation>hi</conversation>" },
+    ]);
+  });
+
+  test("resolves active tools from normalized Pi 1.x system messages and respects removals", () => {
+    const prSub = {
+      name: "pr_subscribe",
+      description: "Subscribe to a PR",
+      parameters: { type: "object", properties: { repository: { type: "string" } } } as never,
+    };
+    const subagent = {
+      name: "subagent",
+      description: "Launch subagent",
+      parameters: { type: "object", properties: {} } as never,
+    };
+
+    const messages: Message[] = [
+      {
+        role: "system",
+        content: "You are a coding assistant.",
+        toolsAdded: [prSub, subagent],
+        timestamp: 1,
+      },
+      userMsg("watch this PR"),
+      {
+        role: "system",
+        content: "",
+        toolsRemoved: [{ name: "subagent" }],
+        timestamp: 2,
+      },
+      userMsg("still watching"),
+    ];
+
+    const resolved = getContextTools({ messages });
+    expect(resolved.map((t) => t.name)).toEqual(["pr_subscribe"]);
+    expect(isToollessOneShotContext({ messages: [messages[0], userMsg("hi")] })).toBe(false);
+
+    const toollessNormalized: Message[] = [
+      { role: "system", content: "Summarize the transcript.", timestamp: 1 },
+      userMsg("<conversation>hello</conversation>"),
+    ];
+    expect(getContextTools({ messages: toollessNormalized })).toEqual([]);
+    expect(isToollessOneShotContext({ messages: toollessNormalized })).toBe(true);
+    expect(buildToollessPromptBlocks({ messages: toollessNormalized })).toEqual([
+      { type: "text", text: "Summarize the transcript." },
+      { type: "text", text: "\n\n" },
+      { type: "text", text: "<conversation>hello</conversation>" },
     ]);
   });
 });
