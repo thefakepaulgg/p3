@@ -2,14 +2,20 @@ import { describe, expect, test } from "bun:test";
 import type { Tool, ToolResultMessage } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import antigravityAcp from "../antigravity-acp.ts";
-import { DEFAULT_EXCLUDED_PI_TOOLS, filterBridgedTools, type AntigravityAcpConfig } from "./config.ts";
-import { PiMcpToolBridge } from "./mcp-bridge.ts";
+import {
+  AGY_MCP_DISPATCH_TOOL,
+  DEFAULT_EXCLUDED_PI_TOOLS,
+  filterBridgedTools,
+  type AntigravityAcpConfig,
+} from "./config.ts";
+import { PiMcpToolBridge, collectPiMcpServers } from "./mcp-bridge.ts";
 
 function makeConfig(overrides: Partial<AntigravityAcpConfig> = {}): AntigravityAcpConfig {
   return {
     binary: "agy",
     mode: "auto",
     autoApproveNative: false,
+    bridgeMcpServers: true,
     excludeTools: [...DEFAULT_EXCLUDED_PI_TOOLS],
     maxToolSchemaBytes: 60_000,
     ...overrides,
@@ -203,14 +209,100 @@ describe("antigravity-acp MCP tool bridge", () => {
     }
   });
 
-  test("registers only the agy provider and does not register or mutate tools for non-AGY sessions", () => {
+  test("bridges Pi MCP servers per-server and routes codemode tools via agy_mcp_dispatch", async () => {
+    const allTools = [
+      {
+        name: "mcp__alpaca_paper__get_account",
+        description: "Get paper account info",
+        parameters: Type.Object({}),
+        exposure: "codemode",
+        namespace: { name: "mcp__alpaca_paper", aliases: ["alpaca-paper"] },
+      },
+      {
+        name: "mcp__openobserve__query",
+        description: "Run log query",
+        parameters: Type.Object({ sql: Type.String() }),
+        exposure: "direct",
+        namespace: { name: "mcp__openobserve", aliases: ["openobserve"] },
+      },
+      {
+        name: "mcp__secret__hidden_op",
+        description: "Hidden tool",
+        parameters: Type.Object({}),
+        exposure: "hidden",
+        namespace: { name: "mcp__secret", aliases: ["secret"] },
+      },
+    ];
+
+    const activeNames = new Set(["mcp__openobserve__query", AGY_MCP_DISPATCH_TOOL]);
+    const collected = collectPiMcpServers(allTools, activeNames, makeConfig(), true);
+
+    expect([...collected.servers.keys()].sort()).toEqual(["alpaca-paper", "openobserve"]);
+    expect(collected.bridgedPiToolNames.has("mcp__secret__hidden_op")).toBe(false);
+
+    const bridge = new PiMcpToolBridge();
+    try {
+      bridge.setTools([]);
+      bridge.setExtraServers(collected.servers);
+      await bridge.ensureStarted();
+
+      const configs = bridge.getAcpMcpServerConfigs();
+      expect(configs.map((c) => c.name)).toEqual(["pi-tools", "alpaca-paper", "openobserve"]);
+      expect(bridge.isBridgeToolName("mcp_alpaca-paper_get_account")).toBe(true);
+      expect(bridge.isBridgeToolName("mcp_unknown_foo")).toBe(false);
+      expect(bridge.isAllowedProxyTool("mcp__alpaca_paper__get_account")).toBe(true);
+      expect(bridge.isAllowedProxyTool("mcp__openobserve__query")).toBe(false);
+      expect(bridge.isAllowedProxyTool("bash")).toBe(false);
+
+      const alpacaCfg = configs.find((c) => c.name === "alpaca-paper")!;
+      const token = alpacaCfg.headers![0].value.replace(/^Bearer /, "");
+
+      const listed = await mcpPost(alpacaCfg.url, token, { method: "tools/list", params: {} });
+      expect(listed.status).toBe(200);
+      expect(listed.payload.result.tools.map((t: { name: string }) => t.name)).toEqual(["get_account"]);
+
+      const dispatched: Array<{ toolName: string; args: Record<string, unknown> }> = [];
+      bridge.setBatchListener((batch) => {
+        for (const call of batch) {
+          dispatched.push({ toolName: call.toolName, args: call.args });
+        }
+        bridge.resolveToolResults(
+          batch.map((call) => ({
+            role: "toolResult",
+            toolCallId: call.toolCallId,
+            toolName: call.toolName,
+            content: [{ type: "text", text: "account-ok" }],
+            isError: false,
+            timestamp: Date.now(),
+          })),
+        );
+      });
+
+      const callRes = await mcpPost(alpacaCfg.url, token, {
+        method: "tools/call",
+        params: { name: "get_account", arguments: {} },
+      });
+      expect(callRes.status).toBe(200);
+      expect(callRes.payload.result.content).toEqual([{ type: "text", text: "account-ok" }]);
+      expect(dispatched).toEqual([
+        {
+          toolName: AGY_MCP_DISPATCH_TOOL,
+          args: { tool: "mcp__alpaca_paper__get_account", arguments: {} },
+        },
+      ]);
+    } finally {
+      await bridge.close();
+    }
+  });
+
+  test("registers only the agy provider and keeps agy_mcp_dispatch inactive for non-AGY sessions", () => {
     const providers: string[] = [];
-    const registeredTools: string[] = [];
+    const registeredTools: Array<{ name: string; defaultActive?: boolean }> = [];
     const commands: string[] = [];
 
     antigravityAcp({
       registerProvider: (id: string) => providers.push(id),
-      registerTool: (tool: { name: string }) => registeredTools.push(tool.name),
+      registerTool: (tool: { name: string; defaultActive?: boolean }) => registeredTools.push(tool),
       registerCommand: (name: string) => commands.push(name),
       on: () => {},
       appendEntry: () => {},
@@ -218,9 +310,9 @@ describe("antigravity-acp MCP tool bridge", () => {
       getAllTools: () => [],
     } as never);
 
-    // Only registers the agy provider (if agy binary is present) and /agy command;
-    // never registers custom tools or mutates other providers.
-    expect(registeredTools).toEqual([]);
+    expect(registeredTools.map((t) => ({ name: t.name, defaultActive: t.defaultActive }))).toEqual(
+      providers.length > 0 ? [{ name: AGY_MCP_DISPATCH_TOOL, defaultActive: false }] : [],
+    );
     if (providers.length > 0) {
       expect(providers).toEqual(["agy"]);
       expect(commands).toEqual(["agy"]);
