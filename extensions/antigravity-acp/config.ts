@@ -5,10 +5,13 @@ import type { Tool } from "@earendil-works/pi-ai";
 
 export type AgyMode = "default" | "accept-edits" | "auto" | "plan";
 
+export const AGY_MCP_DISPATCH_TOOL = "agy_mcp_dispatch";
+
 export interface AntigravityAcpConfig {
   binary: string;
   mode: AgyMode;
   autoApproveNative: boolean;
+  bridgeMcpServers: boolean;
   excludeTools: string[];
   includeTools?: string[];
   maxToolSchemaBytes: number;
@@ -37,6 +40,7 @@ export function loadConfig(): AntigravityAcpConfig {
     binary: process.env.PI_ANTIGRAVITY_ACP_BINARY || "agy",
     mode: "auto",
     autoApproveNative: false,
+    bridgeMcpServers: true,
     excludeTools: [...DEFAULT_EXCLUDED_PI_TOOLS],
     maxToolSchemaBytes: 60_000,
   };
@@ -68,6 +72,9 @@ export function loadConfig(): AntigravityAcpConfig {
   const autoApproveNative =
     typeof obj.autoApproveNative === "boolean" ? obj.autoApproveNative : defaults.autoApproveNative;
 
+  const bridgeMcpServers =
+    typeof obj.bridgeMcpServers === "boolean" ? obj.bridgeMcpServers : defaults.bridgeMcpServers;
+
   const excludeTools = Array.isArray(obj.excludeTools)
     ? obj.excludeTools.filter((v): v is string => typeof v === "string" && v.length > 0)
     : defaults.excludeTools;
@@ -85,6 +92,7 @@ export function loadConfig(): AntigravityAcpConfig {
     binary,
     mode,
     autoApproveNative,
+    bridgeMcpServers,
     excludeTools,
     includeTools,
     maxToolSchemaBytes,
@@ -116,6 +124,10 @@ export function filterBridgedTools(
   let totalBytes = 0;
 
   for (const tool of deduped.values()) {
+    if (tool.name === AGY_MCP_DISPATCH_TOOL) {
+      skipped.push({ name: tool.name, reason: "internal bridge tool" });
+      continue;
+    }
     if (includeSet) {
       if (!includeSet.has(tool.name)) {
         skipped.push({ name: tool.name, reason: "not in includeTools" });

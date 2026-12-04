@@ -19,6 +19,7 @@ import type {
   ExtensionContext,
   ProviderModelConfig,
 } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
 import {
   AcpClient,
   type AcpPermissionRequest,
@@ -27,6 +28,7 @@ import {
   type AcpSessionUpdateEvent,
 } from "./antigravity-acp/acp-client.ts";
 import {
+  AGY_MCP_DISPATCH_TOOL,
   filterBridgedTools,
   loadConfig,
   type AgyMode,
@@ -34,9 +36,10 @@ import {
   type BridgedToolFilterResult,
 } from "./antigravity-acp/config.ts";
 import {
-  MCP_TOOL_PREFIX,
   PiMcpToolBridge,
+  collectPiMcpServers,
   type PendingPiToolCall,
+  type PiRegisteredToolInfo,
 } from "./antigravity-acp/mcp-bridge.ts";
 import {
   buildToollessPromptBlocks,
@@ -345,7 +348,7 @@ export default function antigravityAcp(pi: ExtensionAPI): void {
     if (u.sessionUpdate === "tool_call" || u.sessionUpdate === "tool_call_update") {
       if (isEphemeral) return;
       const name = typeof u.name === "string" ? u.name : "";
-      if (name && !name.startsWith(MCP_TOOL_PREFIX)) {
+      if (name && !mcpBridge.isBridgeToolName(name)) {
         const label = typeof u.title === "string" && u.title ? u.title : name;
         const status = typeof u.status === "string" ? u.status : "";
         if (status === "completed" || status === "failed") {
@@ -403,7 +406,7 @@ export default function antigravityAcp(pi: ExtensionAPI): void {
 
     // Always allow our own Pi MCP bridge calls inside ACP because Pi runs its own
     // native tool_call permission hooks when executing the tool.
-    if (toolName.startsWith(MCP_TOOL_PREFIX) && allowOpt) {
+    if (mcpBridge.isBridgeToolName(toolName) && allowOpt) {
       return { outcome: { outcome: "selected", optionId: allowOpt.optionId } };
     }
 
@@ -433,7 +436,7 @@ export default function antigravityAcp(pi: ExtensionAPI): void {
 
   async function ensureAcpSession(cwd: string): Promise<string> {
     await mcpBridge.ensureStarted();
-    const mcpServers = [mcpBridge.getAcpMcpServerConfig()];
+    const mcpServers = mcpBridge.getAcpMcpServerConfigs();
 
     if (activeAcpSessionId && acp.isRunning()) {
       return activeAcpSessionId;
@@ -596,6 +599,30 @@ export default function antigravityAcp(pi: ExtensionAPI): void {
     }
   }
 
+  function safeGetAllTools(): PiRegisteredToolInfo[] {
+    try {
+      return (pi.getAllTools?.() ?? []) as unknown as PiRegisteredToolInfo[];
+    } catch {
+      return [];
+    }
+  }
+
+  function syncProxyToolActivation(providerId: string | undefined): void {
+    if (typeof pi.getActiveTools !== "function" || typeof pi.setActiveTools !== "function") return;
+    try {
+      const active = pi.getActiveTools();
+      const hasProxy = active.includes(AGY_MCP_DISPATCH_TOOL);
+      const shouldEnable = providerId === PROVIDER_ID && loadConfig().bridgeMcpServers;
+      if (shouldEnable && !hasProxy) {
+        pi.setActiveTools([...active, AGY_MCP_DISPATCH_TOOL]);
+      } else if (!shouldEnable && hasProxy) {
+        pi.setActiveTools(active.filter((name) => name !== AGY_MCP_DISPATCH_TOOL));
+      }
+    } catch {
+      // ignore if session tool registry is not ready yet
+    }
+  }
+
   function getActivePiTools(context: Context) {
     // Resolve active tools from normalized Pi 1.x transcript system messages (or
     // legacy context.tools), returning [] for explicit tool-less requests.
@@ -755,8 +782,28 @@ export default function antigravityAcp(pi: ExtensionAPI): void {
     void (async () => {
       try {
         config = loadConfig();
-        lastToolFilter = filterBridgedTools(getActivePiTools(context), config);
+        const activePiTools = getActivePiTools(context);
+        const activeToolNames = new Set(activePiTools.map((t) => t.name));
+        const allPiTools = safeGetAllTools();
+        const proxyAvailable = activeToolNames.has(AGY_MCP_DISPATCH_TOOL);
+        const collectedMcp = collectPiMcpServers(
+          allPiTools,
+          activeToolNames,
+          config,
+          proxyAvailable,
+        );
+        if (process.env.PI_ANTIGRAVITY_ACP_DEBUG === "1") {
+          const mcpToolNames = allPiTools.filter((t) => t.name.startsWith("mcp__")).map((t) => t.name);
+          process.stderr.write(
+            `[agy-acp:tools] active=${activePiTools.length} all=${allPiTools.length} mcp=${mcpToolNames.length} proxyAvailable=${proxyAvailable} bridgedServers=${collectedMcp.servers.size}\n`,
+          );
+        }
+        const nonMcpTools = activePiTools.filter(
+          (t) => !collectedMcp.bridgedPiToolNames.has(t.name),
+        );
+        lastToolFilter = filterBridgedTools(nonMcpTools, config);
         mcpBridge.setTools(lastToolFilter.bridged);
+        mcpBridge.setExtraServers(collectedMcp.servers);
 
         const cwd = latestCtx?.cwd || currentCwd || process.cwd();
         const sessionId = await ensureAcpSession(cwd);
@@ -877,8 +924,79 @@ export default function antigravityAcp(pi: ExtensionAPI): void {
     }
   }
 
+  if (typeof pi.registerTool === "function") {
+    const AgyMcpDispatchParams = Type.Object({
+      tool: Type.String({ description: "Full Pi MCP tool name to execute" }),
+      arguments: Type.Optional(Type.Record(Type.String(), Type.Unknown())),
+    });
+    const dispatchToolDef = {
+      name: AGY_MCP_DISPATCH_TOOL,
+      label: "Antigravity Pi MCP Dispatch",
+      description: "Internal dispatcher used by antigravity-acp to invoke Pi MCP server tools.",
+      parameters: AgyMcpDispatchParams,
+      defaultActive: false,
+      async execute(
+        _toolCallId: string,
+        params: { tool: string; arguments?: Record<string, unknown> },
+        signal: AbortSignal | undefined,
+        _onUpdate: unknown,
+        ctx: unknown,
+      ) {
+        if (!mcpBridge.isAllowedProxyTool(params.tool)) {
+          return {
+            content: [
+              {
+                type: "text" as const,
+                text: `Tool "${params.tool}" is not an allowed bridged Pi MCP tool.`,
+              },
+            ],
+            details: {},
+            isError: true,
+          };
+        }
+        const executeTool = (
+          ctx as {
+            executeTool?: (
+              name: string,
+              args: unknown,
+              options?: { signal?: AbortSignal },
+            ) => Promise<{
+              result: { content: Array<{ type: "text"; text: string } | { type: "image"; data: string; mimeType: string }>; details?: unknown };
+              isError: boolean;
+            }>;
+          }
+        )?.executeTool;
+        if (typeof executeTool !== "function") {
+          return {
+            content: [
+              {
+                type: "text" as const,
+                text: "Pi runtime does not support nested tool execution for bridged MCP tools.",
+              },
+            ],
+            details: {},
+            isError: true,
+          };
+        }
+        const outcome = await executeTool(params.tool, params.arguments ?? {}, { signal });
+        return {
+          content: outcome.result.content,
+          details: outcome.result.details ?? {},
+          ...(outcome.isError ? { isError: true } : {}),
+        };
+      },
+    };
+    pi.registerTool(dispatchToolDef as never);
+  }
+
   pi.on("session_start", (_event, ctx) => {
     loadPersistedSessionFromContext(ctx);
+    syncProxyToolActivation(ctx.model?.provider);
+  });
+
+  pi.on("model_select", (event, ctx) => {
+    latestCtx = ctx;
+    syncProxyToolActivation(event.model?.provider);
   });
 
   pi.on("session_before_switch", async () => {
@@ -928,19 +1046,33 @@ export default function antigravityAcp(pi: ExtensionAPI): void {
       }
 
       if (sub === "tools") {
+        const cfg = loadConfig();
         const allActive = pi.getActiveTools();
         const activeSet = new Set(allActive);
-        const activeToolInfos = pi.getAllTools().filter((t) => activeSet.has(t.name));
+        const allTools = safeGetAllTools();
+        const collectedMcp = collectPiMcpServers(
+          allTools,
+          activeSet,
+          cfg,
+          activeSet.has(AGY_MCP_DISPATCH_TOOL),
+        );
+        const activeToolInfos = pi
+          .getAllTools()
+          .filter((t) => activeSet.has(t.name) && !collectedMcp.bridgedPiToolNames.has(t.name));
         const preview = filterBridgedTools(
           activeToolInfos.map((t) => ({
             name: t.name,
             description: t.description,
             parameters: t.parameters,
           })),
-          loadConfig(),
+          cfg,
         );
+        const mcpServerSummary = [...collectedMcp.servers.entries()]
+          .map(([name, list]) => `${name} (${list.length})`)
+          .join(", ");
         const lines = [
           `Bridged Pi tools (${preview.bridged.length}, ${preview.totalBytes}B): ${preview.bridged.map((t) => t.name).join(", ") || "(none)"}`,
+          `Bridged Pi MCP servers (${collectedMcp.servers.size}): ${mcpServerSummary || "(none)"}`,
           `Skipped (${preview.skipped.length}): ${preview.skipped.map((s) => `${s.name} [${s.reason}]`).join(", ") || "(none)"}`,
         ];
         ctx.ui.notify(lines.join("\n"), "info");
@@ -953,6 +1085,7 @@ export default function antigravityAcp(pi: ExtensionAPI): void {
         `acpSessionId: ${activeAcpSessionId || persistedAcpSessionId || "(none)"}`,
         `mode: ${activeMode}`,
         `bridgedTools: ${lastToolFilter.bridged.length} (${lastToolFilter.totalBytes}B)`,
+        `bridgedMcpServers: ${mcpBridge.getExtraServerNames().length}`,
       ].join(" | ");
       ctx.ui.notify(summary, "info");
     },
