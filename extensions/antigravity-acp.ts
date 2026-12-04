@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { accessSync, constants as fsConstants } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter, isAbsolute, join } from "node:path";
@@ -42,12 +43,14 @@ import {
   type PiRegisteredToolInfo,
 } from "./antigravity-acp/mcp-bridge.ts";
 import {
+  buildPiSessionInstructions,
   buildToollessPromptBlocks,
   getContextTools,
   getTrailingUserMessages,
   getTurnContinuation,
   isToollessOneShotContext,
   userMessagesToAcpPrompt,
+  type PiSystemPromptDeltaInput,
 } from "./antigravity-acp/messages.ts";
 import { emptyUsage, mapAcpUsage, mergePromptResults } from "./antigravity-acp/usage.ts";
 import {
@@ -151,6 +154,11 @@ export default function antigravityAcp(pi: ExtensionAPI): void {
   let appliedEffort: string | undefined;
   let activeConfigOptions: AcpConfigOption[] | undefined;
   let lastToolFilter: BridgedToolFilterResult = { bridged: [], skipped: [], totalBytes: 0 };
+  let latestSystemPromptOptions: Pick<
+    PiSystemPromptDeltaInput,
+    "customPrompt" | "forceSystemPrompt" | "appendSystemPrompt" | "sections"
+  > | undefined;
+  let lastForwardedInstructionsHash: string | undefined;
   let activeTurn: InFlightTurn | undefined;
   const ephemeralTurns = new Map<string, InFlightTurn>();
 
@@ -594,6 +602,7 @@ export default function antigravityAcp(pi: ExtensionAPI): void {
     appliedMode = undefined;
     appliedModel = undefined;
     appliedEffort = undefined;
+    lastForwardedInstructionsHash = undefined;
     if (oldSessionId) {
       await acp.closeSession(oldSessionId);
     }
@@ -810,6 +819,45 @@ export default function antigravityAcp(pi: ExtensionAPI): void {
         await syncSessionOptions(sessionId, model.id, effort);
 
         let promptBlocks = userMessagesToAcpPrompt(trailingUsers);
+        if (config.forwardSystemInstructions) {
+          const bridgedNames = new Set(lastToolFilter.bridged.map((t) => t.name));
+          const toolGuidelines: string[] = [];
+          for (const info of allPiTools) {
+            if (!bridgedNames.has(info.name) || !Array.isArray(info.promptGuidelines)) continue;
+            for (const g of info.promptGuidelines) {
+              if (typeof g === "string" && g.trim()) toolGuidelines.push(g);
+            }
+          }
+          const ctxPromptOpts =
+            latestSystemPromptOptions ??
+            (
+              latestCtx as
+                | {
+                    getSystemPromptOptions?: () => Pick<
+                      PiSystemPromptDeltaInput,
+                      "customPrompt" | "forceSystemPrompt" | "appendSystemPrompt" | "sections"
+                    >;
+                  }
+                | undefined
+            )?.getSystemPromptOptions?.();
+          const instructions = buildPiSessionInstructions({
+            ...ctxPromptOpts,
+            toolGuidelines,
+            omitMcpServersSection: collectedMcp.servers.size > 0,
+            maxBytes: config.maxSystemInstructionsBytes,
+          });
+          if (instructions) {
+            const hash = createHash("sha256").update(instructions).digest("hex");
+            if (hash !== lastForwardedInstructionsHash) {
+              lastForwardedInstructionsHash = hash;
+              promptBlocks = [
+                { type: "text", text: instructions },
+                { type: "text", text: "\n\n" },
+                ...promptBlocks,
+              ];
+            }
+          }
+        }
         if (options?.onPayload) {
           const replacement = await options.onPayload(
             { sessionId, model: model.id, thought_level: effort, mode: activeMode, prompt: promptBlocks },
@@ -988,6 +1036,26 @@ export default function antigravityAcp(pi: ExtensionAPI): void {
     };
     pi.registerTool(dispatchToolDef as never);
   }
+
+  pi.on("before_agent_start", (event, ctx) => {
+    latestCtx = ctx;
+    const opts = (
+      event as {
+        systemPromptOptions?: Pick<
+          PiSystemPromptDeltaInput,
+          "customPrompt" | "forceSystemPrompt" | "appendSystemPrompt" | "sections"
+        >;
+      }
+    )?.systemPromptOptions;
+    if (opts && typeof opts === "object") {
+      latestSystemPromptOptions = {
+        customPrompt: opts.customPrompt,
+        forceSystemPrompt: opts.forceSystemPrompt,
+        appendSystemPrompt: opts.appendSystemPrompt,
+        sections: opts.sections ? { ...opts.sections } : undefined,
+      };
+    }
+  });
 
   pi.on("session_start", (_event, ctx) => {
     loadPersistedSessionFromContext(ctx);

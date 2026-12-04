@@ -16,6 +16,8 @@ function makeConfig(overrides: Partial<AntigravityAcpConfig> = {}): AntigravityA
     mode: "auto",
     autoApproveNative: false,
     bridgeMcpServers: true,
+    forwardSystemInstructions: true,
+    maxSystemInstructionsBytes: 16_000,
     excludeTools: [...DEFAULT_EXCLUDED_PI_TOOLS],
     maxToolSchemaBytes: 60_000,
     ...overrides,

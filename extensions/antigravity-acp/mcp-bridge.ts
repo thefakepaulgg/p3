@@ -27,6 +27,7 @@ export interface PiRegisteredToolInfo {
   name: string;
   description?: string;
   parameters?: unknown;
+  promptGuidelines?: readonly string[];
   exposure?: string;
   namespace?: {
     name?: string;

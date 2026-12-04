@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import type { AssistantMessage, Message, ToolResultMessage, UserMessage } from "@earendil-works/pi-ai";
 import {
+  buildPiSessionInstructions,
   buildToollessPromptBlocks,
   getContextTools,
   getTrailingUserMessages,
@@ -167,5 +168,37 @@ describe("antigravity-acp message continuation", () => {
       { type: "text", text: "\n\n" },
       { type: "text", text: "<conversation>hello</conversation>" },
     ]);
+  });
+
+  test("builds compact Pi session instructions delta with guidelines, custom prompts, and truncation", () => {
+    expect(buildPiSessionInstructions({})).toBeUndefined();
+
+    const block = buildPiSessionInstructions({
+      customPrompt: "Always answer in haiku.",
+      appendSystemPrompt: "Use metric units.",
+      sections: {
+        mcp_servers: "should be omitted when bridged natively",
+        memory: "Remember project codename is Orion.",
+      },
+      toolGuidelines: [
+        "End every PR comment with <!-- pi-agent -->.",
+        "End every PR comment with <!-- pi-agent -->.",
+      ],
+      omitMcpServersSection: true,
+    });
+
+    expect(block).toContain("<pi_session_instructions>");
+    expect(block).toContain("Always answer in haiku.");
+    expect(block).toContain("Use metric units.");
+    expect(block).toContain("<memory>\nRemember project codename is Orion.\n</memory>");
+    expect(block).not.toContain("mcp_servers");
+    expect(block?.match(/<!-- pi-agent -->/g)).toHaveLength(1);
+
+    const truncated = buildPiSessionInstructions({
+      appendSystemPrompt: "x".repeat(500),
+      maxBytes: 100,
+    });
+    expect(truncated).toContain("...[truncated]");
+    expect(Buffer.byteLength(truncated!, "utf8")).toBeLessThan(200);
   });
 });
