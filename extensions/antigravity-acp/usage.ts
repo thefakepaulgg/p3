@@ -49,17 +49,39 @@ export function mapAcpUsage(
       ? { ...emptyUsage(), totalTokens: contextUsedTokens }
       : emptyUsage();
   }
-  const input = u.inputTokens ?? 0;
+  let input = u.inputTokens ?? 0;
   const output = u.outputTokens ?? 0;
-  const cacheRead = u.cachedReadTokens ?? 0;
-  const cacheWrite = u.cachedWriteTokens ?? 0;
+  let cacheRead = u.cachedReadTokens ?? 0;
+  let cacheWrite = u.cachedWriteTokens ?? 0;
   // ACP session/prompt usage sums tokens across all internal tool-call steps in a turn,
-  // whereas Pi uses usage.totalTokens as current single-request context window occupancy.
-  // Prefer the latest usage_update.used value when available so multi-step turns do not
-  // inflate context percentage above 100% or trigger false compaction.
+  // whereas Pi treats Usage as a single-request snapshot: totalTokens for context window
+  // occupancy and input + cacheRead for silent-overflow detection (isContextOverflow).
+  // Prefer the latest usage_update.used value when available, and scale cumulative prompt
+  // buckets down proportionally so multi-step turns do not exceed contextUsedTokens and
+  // trigger false overflow compaction.
   const totalTokens = hasContextUsed
     ? contextUsedTokens
     : (u.totalTokens ?? input + output + cacheRead + cacheWrite);
+  const rawPrompt = input + cacheRead + cacheWrite;
+  if (hasContextUsed && rawPrompt > contextUsedTokens) {
+    const rawInput = input;
+    const rawCacheRead = cacheRead;
+    const rawCacheWrite = cacheWrite;
+    const scale = contextUsedTokens / rawPrompt;
+    input = Math.floor(rawInput * scale);
+    cacheRead = Math.floor(rawCacheRead * scale);
+    cacheWrite = Math.floor(rawCacheWrite * scale);
+    const remainder = Math.floor(contextUsedTokens) - (input + cacheRead + cacheWrite);
+    if (remainder > 0) {
+      if (rawCacheRead >= rawInput && rawCacheRead >= rawCacheWrite) {
+        cacheRead += remainder;
+      } else if (rawInput >= rawCacheWrite) {
+        input += remainder;
+      } else {
+        cacheWrite += remainder;
+      }
+    }
+  }
   return {
     input,
     output,
