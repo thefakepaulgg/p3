@@ -109,9 +109,13 @@ export function filterBridgedTools(
 
   const excludeSet = new Set(config.excludeTools);
   const includeSet = config.includeTools ? new Set(config.includeTools) : undefined;
+  const deduped = new Map<string, Tool>();
+  for (const tool of tools) {
+    deduped.set(tool.name, tool);
+  }
   let totalBytes = 0;
 
-  for (const tool of tools) {
+  for (const tool of deduped.values()) {
     if (includeSet) {
       if (!includeSet.has(tool.name)) {
         skipped.push({ name: tool.name, reason: "not in includeTools" });

@@ -1,4 +1,13 @@
-import type { Context, Message, ToolResultMessage, UserMessage } from "@earendil-works/pi-ai";
+import {
+  getCurrentTools,
+  getSystemMessageText,
+  normalizeContext,
+  type Context,
+  type Message,
+  type Tool,
+  type ToolResultMessage,
+  type UserMessage,
+} from "@earendil-works/pi-ai";
 import type { AcpPromptBlock } from "./acp-client.ts";
 
 export interface TurnContinuation {
@@ -77,30 +86,57 @@ export function userMessagesToAcpPrompt(messages: readonly UserMessage[]): AcpPr
 }
 
 /**
+ * Resolves the active Pi tool declarations for a `streamSimple` request.
+ *
+ * Pi 1.x normalizes request contexts before calling providers, moving `context.tools`
+ * onto `system` messages (`toolsAdded` / `toolsRemoved`). Using `normalizeContext` +
+ * `getCurrentTools` handles both normalized transcripts and legacy `context.tools`
+ * callers while still returning `[]` for explicit tool-less requests.
+ */
+export function getContextTools(
+  context: Pick<Context, "tools" | "messages" | "systemPrompt">,
+): Tool[] {
+  const normalized = normalizeContext({
+    messages: context.messages,
+    ...(context.tools !== undefined ? { tools: context.tools } : {}),
+    ...(context.systemPrompt !== undefined ? { systemPrompt: context.systemPrompt } : {}),
+  });
+  return getCurrentTools(normalized.messages);
+}
+
+/**
  * Returns true for tool-less single-turn utility requests such as Pi compaction
  * or branch summarization, which expect a plain text response with no tool calls
  * and must not reuse or pollute the persistent coding ACP session.
  */
 export function isToollessOneShotContext(
-  context: Pick<Context, "tools" | "messages">,
+  context: Pick<Context, "tools" | "messages" | "systemPrompt">,
 ): boolean {
-  const hasTools = Array.isArray(context.tools) && context.tools.length > 0;
-  return (
-    !hasTools &&
-    context.messages.length === 1 &&
-    context.messages[0]?.role === "user"
-  );
+  if (getContextTools(context).length > 0) {
+    return false;
+  }
+  const nonSystemMessages = context.messages.filter((msg) => msg.role !== "system");
+  return nonSystemMessages.length === 1 && nonSystemMessages[0]?.role === "user";
 }
 
 /**
  * Builds ACP prompt blocks for a tool-less one-shot request, preserving any
- * custom `systemPrompt` (such as Pi's summarization instructions) inline.
+ * custom `systemPrompt` or leading system message instructions inline.
  */
 export function buildToollessPromptBlocks(
   context: Pick<Context, "systemPrompt" | "messages">,
 ): AcpPromptBlock[] {
   const userBlocks = userMessagesToAcpPrompt(getTrailingUserMessages(context.messages));
-  const systemPrompt = context.systemPrompt?.trim();
+  const systemParts: string[] = [];
+  if (context.systemPrompt?.trim()) {
+    systemParts.push(context.systemPrompt.trim());
+  }
+  for (const msg of context.messages) {
+    if (msg.role !== "system") continue;
+    const text = getSystemMessageText(msg).trim();
+    if (text) systemParts.push(text);
+  }
+  const systemPrompt = systemParts.join("\n\n").trim();
   if (!systemPrompt) {
     return userBlocks;
   }

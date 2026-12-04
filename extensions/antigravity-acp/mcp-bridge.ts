@@ -131,8 +131,12 @@ export class PiMcpToolBridge {
   }
 
   setTools(tools: readonly Tool[]): void {
-    this.tools = [...tools];
-    this.toolsByName = new Map(this.tools.map((t) => [t.name, t]));
+    const deduped = new Map<string, Tool>();
+    for (const tool of tools) {
+      deduped.set(tool.name, tool);
+    }
+    this.tools = [...deduped.values()];
+    this.toolsByName = deduped;
   }
 
   getTools(): readonly Tool[] {
