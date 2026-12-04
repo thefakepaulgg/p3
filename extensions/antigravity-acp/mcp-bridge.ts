@@ -10,8 +10,126 @@ import {
   type CallToolResult,
 } from "@modelcontextprotocol/sdk/types.js";
 
+import { AGY_MCP_DISPATCH_TOOL, type AntigravityAcpConfig } from "./config.ts";
+import type { AcpMcpServerHttp } from "./acp-client.ts";
+
 export const MCP_SERVER_NAME = "pi-tools";
 export const MCP_TOOL_PREFIX = `mcp_${MCP_SERVER_NAME}_`;
+
+export interface BridgedToolEntry {
+  exposedName: string;
+  piToolName: string;
+  dispatchViaProxy?: boolean;
+  tool: Tool;
+}
+
+export interface PiRegisteredToolInfo {
+  name: string;
+  description?: string;
+  parameters?: unknown;
+  exposure?: string;
+  namespace?: {
+    name?: string;
+    aliases?: readonly string[];
+  };
+}
+
+export interface CollectedPiMcpServers {
+  servers: Map<string, BridgedToolEntry[]>;
+  bridgedPiToolNames: Set<string>;
+}
+
+function sanitizeServerName(raw: string): string {
+  const cleaned = raw.replace(/[^a-zA-Z0-9_-]+/g, "-").replace(/^-+|-+$/g, "");
+  if (!cleaned) return "pi-mcp";
+  return cleaned === MCP_SERVER_NAME ? `pi-mcp-${cleaned}` : cleaned;
+}
+
+function extractMcpServerAndTool(info: PiRegisteredToolInfo): { server: string; toolName: string } | undefined {
+  if (!info.name.startsWith("mcp__")) return undefined;
+  const rest = info.name.slice("mcp__".length);
+  const sepIdx = rest.indexOf("__");
+  if (sepIdx <= 0 || sepIdx >= rest.length - 2) return undefined;
+
+  const parsedServer = rest.slice(0, sepIdx);
+  const toolName = rest.slice(sepIdx + 2);
+  const alias = info.namespace?.aliases?.find((a) => typeof a === "string" && a.trim().length > 0);
+  const nsName =
+    typeof info.namespace?.name === "string" && info.namespace.name.startsWith("mcp__")
+      ? info.namespace.name.slice("mcp__".length)
+      : info.namespace?.name;
+  const server = sanitizeServerName(alias || nsName || parsedServer);
+  return { server, toolName };
+}
+
+/**
+ * Groups Pi's registered `mcp__*` tools by MCP server so AGY can index each server
+ * natively while routing tool calls back through Pi's authenticated MCP connections.
+ */
+export function collectPiMcpServers(
+  allTools: readonly PiRegisteredToolInfo[],
+  activeToolNames: ReadonlySet<string>,
+  config: Pick<AntigravityAcpConfig, "excludeTools" | "includeTools" | "bridgeMcpServers">,
+  proxyAvailable: boolean,
+): CollectedPiMcpServers {
+  const servers = new Map<string, BridgedToolEntry[]>();
+  const bridgedPiToolNames = new Set<string>();
+  if (!config.bridgeMcpServers) {
+    return { servers, bridgedPiToolNames };
+  }
+
+  const excludeSet = new Set(config.excludeTools);
+  const includeSet = config.includeTools ? new Set(config.includeTools) : undefined;
+  const seenByServer = new Map<string, Set<string>>();
+
+  for (const info of allTools) {
+    if (info.exposure === "hidden") continue;
+    const parsed = extractMcpServerAndTool(info);
+    if (!parsed) continue;
+
+    const { server, toolName } = parsed;
+    const qualified = `${server}/${toolName}`;
+    if (includeSet) {
+      if (!includeSet.has(info.name) && !includeSet.has(qualified) && !includeSet.has(server)) {
+        continue;
+      }
+    } else if (excludeSet.has(info.name) || excludeSet.has(qualified) || excludeSet.has(server)) {
+      continue;
+    }
+
+    const isDirectlyActive = activeToolNames.has(info.name);
+    // Non-direct (codemode/deferred) MCP tools require the AGY proxy tool to execute in Pi.
+    if (!isDirectlyActive && !proxyAvailable) continue;
+
+    let serverSeen = seenByServer.get(server);
+    if (!serverSeen) {
+      serverSeen = new Set();
+      seenByServer.set(server, serverSeen);
+    }
+    if (serverSeen.has(toolName)) continue;
+    serverSeen.add(toolName);
+
+    const tool: Tool = {
+      name: info.name,
+      description: info.description || toolName,
+      parameters: (info.parameters ?? { type: "object", properties: {} }) as Tool["parameters"],
+    };
+    let list = servers.get(server);
+    if (!list) {
+      list = [];
+      servers.set(server, list);
+    }
+    list.push({
+      exposedName: toolName,
+      piToolName: info.name,
+      dispatchViaProxy: !isDirectlyActive,
+      tool,
+    });
+    bridgedPiToolNames.add(info.name);
+  }
+
+  return { servers, bridgedPiToolNames };
+}
 
 export interface PendingPiToolCall {
   toolCallId: string;
@@ -78,7 +196,8 @@ export class PiMcpToolBridge {
   private port = 0;
   private readonly token = randomBytes(24).toString("hex");
   private tools: Tool[] = [];
-  private toolsByName = new Map<string, Tool>();
+  private servers = new Map<string, Map<string, BridgedToolEntry>>([[MCP_SERVER_NAME, new Map()]]);
+  private allowedProxyTools = new Set<string>();
   private callCounter = 0;
 
   private readonly inflight = new Map<string, DeferredToolCall>();
@@ -113,12 +232,7 @@ export class PiMcpToolBridge {
     return { url: `http://127.0.0.1:${this.port}/mcp`, token: this.token };
   }
 
-  getAcpMcpServerConfig(): {
-    type: "http";
-    name: string;
-    url: string;
-    headers: Array<{ name: string; value: string }>;
-  } {
+  getAcpMcpServerConfig(): AcpMcpServerHttp {
     if (!this.server || this.port <= 0) {
       throw new Error("MCP bridge server is not started.");
     }
@@ -130,13 +244,70 @@ export class PiMcpToolBridge {
     };
   }
 
+  getAcpMcpServerConfigs(): AcpMcpServerHttp[] {
+    const configs: AcpMcpServerHttp[] = [this.getAcpMcpServerConfig()];
+    for (const [serverName, entries] of this.servers.entries()) {
+      if (serverName === MCP_SERVER_NAME || entries.size === 0) continue;
+      configs.push({
+        type: "http",
+        name: serverName,
+        url: `http://127.0.0.1:${this.port}/mcp/${encodeURIComponent(serverName)}`,
+        headers: [{ name: "Authorization", value: `Bearer ${this.token}` }],
+      });
+    }
+    return configs;
+  }
+
+  isBridgeToolName(acpToolName: string): boolean {
+    if (acpToolName.startsWith(MCP_TOOL_PREFIX)) return true;
+    for (const serverName of this.servers.keys()) {
+      if (acpToolName.startsWith(`mcp_${serverName}_`)) return true;
+    }
+    return false;
+  }
+
+  isAllowedProxyTool(piToolName: string): boolean {
+    return this.allowedProxyTools.has(piToolName);
+  }
+
   setTools(tools: readonly Tool[]): void {
     const deduped = new Map<string, Tool>();
+    const entries = new Map<string, BridgedToolEntry>();
     for (const tool of tools) {
       deduped.set(tool.name, tool);
+      entries.set(tool.name, {
+        exposedName: tool.name,
+        piToolName: tool.name,
+        dispatchViaProxy: false,
+        tool,
+      });
     }
     this.tools = [...deduped.values()];
-    this.toolsByName = deduped;
+    this.servers.set(MCP_SERVER_NAME, entries);
+  }
+
+  setExtraServers(extraServers: ReadonlyMap<string, readonly BridgedToolEntry[]>): void {
+    for (const key of [...this.servers.keys()]) {
+      if (key !== MCP_SERVER_NAME) {
+        this.servers.delete(key);
+      }
+    }
+    this.allowedProxyTools.clear();
+    for (const [serverName, list] of extraServers.entries()) {
+      if (serverName === MCP_SERVER_NAME || list.length === 0) continue;
+      const map = new Map<string, BridgedToolEntry>();
+      for (const entry of list) {
+        map.set(entry.exposedName, entry);
+        if (entry.dispatchViaProxy) {
+          this.allowedProxyTools.add(entry.piToolName);
+        }
+      }
+      this.servers.set(serverName, map);
+    }
+  }
+
+  getExtraServerNames(): string[] {
+    return [...this.servers.keys()].filter((name) => name !== MCP_SERVER_NAME);
   }
 
   getTools(): readonly Tool[] {
@@ -207,18 +378,32 @@ export class PiMcpToolBridge {
     }, 20);
   }
 
-  private enqueueToolCall(toolName: string, rawArgs: Record<string, unknown>): Promise<CallToolResult> {
-    const tool = this.toolsByName.get(toolName);
-    if (!tool) {
+  private enqueueToolCall(
+    serverName: string,
+    exposedName: string,
+    rawArgs: Record<string, unknown>,
+  ): Promise<CallToolResult> {
+    const entry = this.servers.get(serverName)?.get(exposedName);
+    if (!entry) {
       return Promise.resolve({
         isError: true,
-        content: [{ type: "text", text: `Tool "${toolName}" is not currently active in Pi.` }],
+        content: [{ type: "text", text: `Tool "${exposedName}" is not currently active in Pi.` }],
       });
     }
 
-    const args = stripInjectedToolSummary(tool, rawArgs);
+    const args = stripInjectedToolSummary(entry.tool, rawArgs);
     const toolCallId = `agymcp_${++this.callCounter}_${randomBytes(4).toString("hex")}`;
-    const call: PendingPiToolCall = { toolCallId, toolName, args };
+    const call: PendingPiToolCall = entry.dispatchViaProxy
+      ? {
+          toolCallId,
+          toolName: AGY_MCP_DISPATCH_TOOL,
+          args: { tool: entry.piToolName, arguments: args },
+        }
+      : {
+          toolCallId,
+          toolName: entry.piToolName,
+          args,
+        };
 
     return new Promise<CallToolResult>((resolve) => {
       this.inflight.set(toolCallId, { call, resolve });
@@ -229,18 +414,33 @@ export class PiMcpToolBridge {
     });
   }
 
+  private resolveServerForPath(pathname: string): string | undefined {
+    if (pathname === "/mcp") return MCP_SERVER_NAME;
+    if (!pathname.startsWith("/mcp/")) return undefined;
+    const raw = pathname.slice("/mcp/".length);
+    if (!raw || raw.includes("/")) return undefined;
+    try {
+      const decoded = decodeURIComponent(raw);
+      return this.servers.has(decoded) ? decoded : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
   private async handleHttpRequest(
     req: http.IncomingMessage,
     res: http.ServerResponse,
   ): Promise<void> {
     const debug = process.env.PI_ANTIGRAVITY_ACP_DEBUG === "1";
     const pathname = (req.url || "/").split("?")[0];
+    const serverName = this.resolveServerForPath(pathname);
+    const serverTools = serverName ? this.servers.get(serverName) : undefined;
     if (debug) {
       process.stderr.write(
-        `[agy-acp:mcp] ${req.method} ${pathname} auth=${req.headers.authorization ? "present" : "none"} tools=${this.tools.length}\n`,
+        `[agy-acp:mcp] ${req.method} ${pathname} server=${serverName ?? "none"} auth=${req.headers.authorization ? "present" : "none"} tools=${serverTools?.size ?? 0}\n`,
       );
     }
-    if (pathname !== "/mcp") {
+    if (!serverName || !serverTools) {
       res.writeHead(404, { "Content-Type": "text/plain" }).end("Not found");
       return;
     }
@@ -251,17 +451,20 @@ export class PiMcpToolBridge {
     }
 
     const mcpServer = new Server(
-      { name: MCP_SERVER_NAME, version: "0.1.0" },
+      { name: serverName, version: "0.1.0" },
       { capabilities: { tools: {} } },
     );
 
-    mcpServer.setRequestHandler(ListToolsRequestSchema, async () => ({
-      tools: this.tools.map((tool) => ({
-        name: tool.name,
-        description: tool.description || tool.name,
-        inputSchema: sanitizeInputSchema(tool.parameters),
-      })),
-    }));
+    mcpServer.setRequestHandler(ListToolsRequestSchema, async () => {
+      const current = this.servers.get(serverName);
+      return {
+        tools: [...(current?.values() ?? [])].map((entry) => ({
+          name: entry.exposedName,
+          description: entry.tool.description || entry.exposedName,
+          inputSchema: sanitizeInputSchema(entry.tool.parameters),
+        })),
+      };
+    });
 
     mcpServer.setRequestHandler(CallToolRequestSchema, async (request) => {
       const name = request.params.name;
@@ -269,7 +472,7 @@ export class PiMcpToolBridge {
         request.params.arguments && typeof request.params.arguments === "object"
           ? (request.params.arguments as Record<string, unknown>)
           : {};
-      return await this.enqueueToolCall(name, args);
+      return await this.enqueueToolCall(serverName, name, args);
     });
 
     const transport = new StreamableHTTPServerTransport({
