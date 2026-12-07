@@ -575,6 +575,17 @@ export default function antigravityAcp(pi: ExtensionAPI): void {
         : { outcome: { outcome: "cancelled" } };
     }
 
+    if (
+      activeTurn &&
+      (!req.sessionId || req.sessionId === activeTurn.acpSessionId) &&
+      activeTurn.steeringCancelInFlight
+    ) {
+      triggerSteerCancelNow(activeTurn);
+      return denyOpt
+        ? { outcome: { outcome: "selected", optionId: denyOpt.optionId } }
+        : { outcome: { outcome: "cancelled" } };
+    }
+
     // Always allow our own Pi MCP bridge calls inside ACP because Pi runs its own
     // native tool_call permission hooks when executing the tool.
     if (mcpBridge.isBridgeToolName(toolName) && allowOpt) {
