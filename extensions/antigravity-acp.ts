@@ -727,6 +727,7 @@ export default function antigravityAcp(pi: ExtensionAPI): void {
       };
       if (signal.aborted) {
         onAbort();
+        finishStreamError(attached, "aborted", "Aborted by user.");
         return attached;
       }
       signal.addEventListener("abort", onAbort, { once: true });
@@ -947,6 +948,7 @@ export default function antigravityAcp(pi: ExtensionAPI): void {
   }
 
   function startPromptChain(turn: InFlightTurn, initialBlocks: AcpPromptBlock[]): void {
+    if (turn.aborted || activeTurn !== turn) return;
     turn.promptRunning = true;
     turn.finishedResult = undefined;
     turn.finishedError = undefined;
