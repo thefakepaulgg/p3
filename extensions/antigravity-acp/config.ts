@@ -6,6 +6,7 @@ import type { Tool } from "@earendil-works/pi-ai";
 export type AgyMode = "default" | "accept-edits" | "auto" | "plan";
 
 export const AGY_MCP_DISPATCH_TOOL = "agy_mcp_dispatch";
+export const AGY_NATIVE_TOOL = "agy_native_tool";
 
 export interface AntigravityAcpConfig {
   binary: string;
@@ -142,7 +143,7 @@ export function filterBridgedTools(
   let totalBytes = 0;
 
   for (const tool of deduped.values()) {
-    if (tool.name === AGY_MCP_DISPATCH_TOOL) {
+    if (tool.name === AGY_MCP_DISPATCH_TOOL || tool.name === AGY_NATIVE_TOOL) {
       skipped.push({ name: tool.name, reason: "internal bridge tool" });
       continue;
     }

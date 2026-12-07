@@ -54,6 +54,28 @@ export interface AcpPermissionOption {
   kind?: string;
 }
 
+export interface AcpToolLocation {
+  path: string;
+  line?: number;
+}
+
+export interface AcpToolContentDiff {
+  type: "diff";
+  path?: string;
+  oldText?: string | null;
+  newText?: string;
+}
+
+export interface AcpToolContentBlock {
+  type: "content";
+  content?: { type?: string; text?: string };
+}
+
+export type AcpToolContent =
+  | AcpToolContentDiff
+  | AcpToolContentBlock
+  | { type: string; [key: string]: unknown };
+
 export interface AcpPermissionRequest {
   sessionId?: string;
   toolCall?: {
@@ -63,6 +85,8 @@ export interface AcpPermissionRequest {
     kind?: string;
     args?: Record<string, unknown>;
     rawInput?: Record<string, unknown>;
+    locations?: AcpToolLocation[];
+    content?: AcpToolContent[];
   };
   options?: AcpPermissionOption[];
 }
@@ -71,13 +95,16 @@ export interface AcpSessionUpdateEvent {
   sessionId: string;
   update: {
     sessionUpdate: string;
-    content?: { type?: string; text?: string };
+    content?: { type?: string; text?: string } | AcpToolContent[];
     toolCallId?: string;
     name?: string;
     title?: string;
     status?: string;
     kind?: string;
     args?: Record<string, unknown>;
+    locations?: AcpToolLocation[];
+    rawInput?: Record<string, unknown>;
+    rawOutput?: unknown;
     configOptions?: AcpConfigOption[];
     used?: number;
     size?: number;

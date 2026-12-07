@@ -29,7 +29,18 @@ import {
   type AcpSessionUpdateEvent,
 } from "./antigravity-acp/acp-client.ts";
 import {
+  NativeToolTracker,
+  activityToToolText,
+  formatWorkingLabel,
+  isActivityError,
+  renderNativeToolCall,
+  renderNativeToolResult,
+  type AgyNativeToolArgs,
+  type AgyNativeToolDetails,
+} from "./antigravity-acp/activity.ts";
+import {
   AGY_MCP_DISPATCH_TOOL,
+  AGY_NATIVE_TOOL,
   filterBridgedTools,
   loadConfig,
   type AgyMode,
@@ -82,11 +93,16 @@ interface AttachedStream {
 
 interface InFlightTurn {
   acpSessionId: string;
+  cwd: string;
   model: Model<Api>;
   attached: AttachedStream | undefined;
   bufferedUpdates: AcpSessionUpdateEvent[];
   awaitingToolCallIds: Set<string>;
   queuedSteerPrompts: AcpPromptBlock[][];
+  nativeTools: NativeToolTracker;
+  nativeToolAvailable: boolean;
+  queuedNativeCalls: PendingPiToolCall[];
+  nativeFlushTimer: ReturnType<typeof setTimeout> | undefined;
   contextUsedTokens?: number;
   accumulatedResult?: AcpPromptResult;
   finishedResult?: AcpPromptResult;
@@ -169,6 +185,55 @@ export default function antigravityAcp(pi: ExtensionAPI): void {
     } catch {
       // ignore UI status errors
     }
+  }
+
+  function setWorkingMessage(text: string | undefined): void {
+    if (!latestCtx?.hasUI || typeof latestCtx.ui.setWorkingMessage !== "function") return;
+    try {
+      latestCtx.ui.setWorkingMessage(text);
+    } catch {
+      // ignore UI working message errors
+    }
+  }
+
+  function clearActivityUi(): void {
+    setStatus(undefined);
+    setWorkingMessage(undefined);
+  }
+
+  function refreshStatusFromTurn(turn: InFlightTurn): void {
+    const active = turn.nativeTools.getActiveItem();
+    if (active) {
+      const label = formatWorkingLabel(active);
+      setStatus(`agy: ${label}`);
+      setWorkingMessage(`agy: ${label}`);
+    } else {
+      clearActivityUi();
+    }
+  }
+
+  function clearNativeFlushTimer(turn: InFlightTurn): void {
+    if (turn.nativeFlushTimer) {
+      clearTimeout(turn.nativeFlushTimer);
+      turn.nativeFlushTimer = undefined;
+    }
+  }
+
+  function flushQueuedNativeCalls(turn: InFlightTurn): void {
+    clearNativeFlushTimer(turn);
+    if (turn.queuedNativeCalls.length === 0) return;
+    if (!turn.attached || turn.attached.ended) return;
+    const batch = turn.queuedNativeCalls.splice(0);
+    yieldToolBatchToPi(turn, batch);
+  }
+
+  function scheduleNativeFlush(turn: InFlightTurn): void {
+    if (turn.nativeFlushTimer) return;
+    turn.nativeFlushTimer = setTimeout(() => {
+      turn.nativeFlushTimer = undefined;
+      if (activeTurn !== turn || turn.aborted) return;
+      flushQueuedNativeCalls(turn);
+    }, 20);
   }
 
   function closeOpenBlock(attached: AttachedStream): void {
@@ -262,7 +327,7 @@ export default function antigravityAcp(pi: ExtensionAPI): void {
       message: attached.partial,
     });
     attached.stream.end();
-    setStatus(undefined);
+    clearActivityUi();
   }
 
   function finishStreamError(
@@ -283,7 +348,7 @@ export default function antigravityAcp(pi: ExtensionAPI): void {
       error: attached.partial,
     });
     attached.stream.end();
-    setStatus(undefined);
+    clearActivityUi();
   }
 
   function yieldToolBatchToPi(turn: InFlightTurn, batch: PendingPiToolCall[]): void {
@@ -337,6 +402,7 @@ export default function antigravityAcp(pi: ExtensionAPI): void {
     turn: InFlightTurn,
     event: AcpSessionUpdateEvent,
     isEphemeral = false,
+    fromReplay = false,
   ): void {
     const u = event.update;
     if (u.sessionUpdate === "config_option_update" && Array.isArray(u.configOptions)) {
@@ -356,16 +422,44 @@ export default function antigravityAcp(pi: ExtensionAPI): void {
     if (u.sessionUpdate === "tool_call" || u.sessionUpdate === "tool_call_update") {
       if (isEphemeral) return;
       const name = typeof u.name === "string" ? u.name : "";
-      if (name && !mcpBridge.isBridgeToolName(name)) {
-        const label = typeof u.title === "string" && u.title ? u.title : name;
-        const status = typeof u.status === "string" ? u.status : "";
-        if (status === "completed" || status === "failed") {
-          setStatus(undefined);
-        } else {
-          setStatus(`agy: ${label}`);
-        }
+      if (name && mcpBridge.isBridgeToolName(name)) return;
+      if (!name && !u.toolCallId) return;
+
+      const { activity, isNew } = fromReplay
+        ? {
+            activity: (u.toolCallId ? turn.nativeTools.get(u.toolCallId) : undefined) ?? turn.nativeTools.recordUpdate(u, turn.cwd).activity,
+            isNew: true,
+          }
+        : turn.nativeTools.recordUpdate(u, turn.cwd);
+      refreshStatusFromTurn(turn);
+
+      if (!turn.nativeToolAvailable || !isNew) return;
+
+      const call: PendingPiToolCall = {
+        toolCallId: activity.id,
+        toolName: AGY_NATIVE_TOOL,
+        args: {
+          label: activity.label,
+          ...(activity.target ? { target: activity.target } : {}),
+          ...(activity.lineRange ? { lineRange: activity.lineRange } : {}),
+          ...(activity.name ? { name: activity.name } : {}),
+        },
+      };
+
+      if (!turn.attached || turn.attached.ended) {
+        turn.bufferedUpdates.push(event);
+        return;
+      }
+
+      turn.queuedNativeCalls.push(call);
+      if (!fromReplay) {
+        scheduleNativeFlush(turn);
       }
       return;
+    }
+
+    if (turn.queuedNativeCalls.length > 0 && turn.attached && !turn.attached.ended) {
+      flushQueuedNativeCalls(turn);
     }
 
     const attached = turn.attached;
@@ -376,10 +470,16 @@ export default function antigravityAcp(pi: ExtensionAPI): void {
       return;
     }
 
-    if (u.sessionUpdate === "agent_message_chunk" && u.content?.type === "text" && u.content.text) {
+    if (
+      u.sessionUpdate === "agent_message_chunk" &&
+      !Array.isArray(u.content) &&
+      u.content?.type === "text" &&
+      u.content.text
+    ) {
       appendTextDelta(attached, u.content.text);
     } else if (
       u.sessionUpdate === "agent_thought_chunk" &&
+      !Array.isArray(u.content) &&
       u.content?.type === "text" &&
       u.content.text
     ) {
@@ -528,13 +628,16 @@ export default function antigravityAcp(pi: ExtensionAPI): void {
     if (!turn) return;
     turn.aborted = true;
     activeTurn = undefined;
+    clearNativeFlushTimer(turn);
+    turn.queuedNativeCalls = [];
+    turn.nativeTools.settleAll(true);
     mcpBridge.setBatchListener(undefined);
     mcpBridge.abortAll(reason);
     acp.cancel(turn.acpSessionId);
     if (turn.attached && !turn.attached.ended) {
       finishStreamError(turn.attached, "aborted", reason);
     }
-    setStatus(undefined);
+    clearActivityUi();
   }
 
   function attachStreamToTurn(
@@ -566,29 +669,45 @@ export default function antigravityAcp(pi: ExtensionAPI): void {
     turn.attached = attached;
     stream.push({ type: "start", partial });
 
-    if (turn.bufferedUpdates.length > 0) {
-      const pendingUpdates = turn.bufferedUpdates.splice(0);
-      for (const evt of pendingUpdates) {
-        applySessionUpdate(turn, evt);
+    while (turn.bufferedUpdates.length > 0 && turn.attached === attached && !attached.ended) {
+      const next = turn.bufferedUpdates[0];
+      if (
+        turn.queuedNativeCalls.length > 0 &&
+        next.update.sessionUpdate !== "tool_call" &&
+        next.update.sessionUpdate !== "tool_call_update"
+      ) {
+        flushQueuedNativeCalls(turn);
+        break;
       }
+      turn.bufferedUpdates.shift();
+      applySessionUpdate(turn, next, false, true);
+    }
+
+    if (turn.queuedNativeCalls.length > 0 && turn.attached === attached && !attached.ended) {
+      flushQueuedNativeCalls(turn);
     }
 
     mcpBridge.setBatchListener((batch) => {
       if (activeTurn !== turn || turn.aborted) return;
-      yieldToolBatchToPi(turn, batch);
+      clearNativeFlushTimer(turn);
+      const combined =
+        turn.queuedNativeCalls.length > 0 ? [...turn.queuedNativeCalls.splice(0), ...batch] : batch;
+      yieldToolBatchToPi(turn, combined);
     });
 
-    if (turn.finishedError) {
-      const err = turn.finishedError;
-      activeTurn = undefined;
-      mcpBridge.setBatchListener(undefined);
-      finishStreamError(attached, turn.aborted ? "aborted" : "error", err.message);
-    } else if (turn.finishedResult) {
-      const res = turn.finishedResult;
-      const contextUsedTokens = turn.contextUsedTokens;
-      activeTurn = undefined;
-      mcpBridge.setBatchListener(undefined);
-      finishStreamSuccess(attached, res, contextUsedTokens);
+    if (turn.attached === attached && !attached.ended) {
+      if (turn.finishedError) {
+        const err = turn.finishedError;
+        activeTurn = undefined;
+        mcpBridge.setBatchListener(undefined);
+        finishStreamError(attached, turn.aborted ? "aborted" : "error", err.message);
+      } else if (turn.finishedResult) {
+        const res = turn.finishedResult;
+        const contextUsedTokens = turn.contextUsedTokens;
+        activeTurn = undefined;
+        mcpBridge.setBatchListener(undefined);
+        finishStreamSuccess(attached, res, contextUsedTokens);
+      }
     }
 
     return attached;
@@ -596,6 +715,7 @@ export default function antigravityAcp(pi: ExtensionAPI): void {
 
   async function resetSession(): Promise<void> {
     abortActiveTurn("Antigravity ACP session reset.");
+    clearActivityUi();
     const oldSessionId = activeAcpSessionId;
     activeAcpSessionId = undefined;
     persistedAcpSessionId = undefined;
@@ -620,12 +740,25 @@ export default function antigravityAcp(pi: ExtensionAPI): void {
     if (typeof pi.getActiveTools !== "function" || typeof pi.setActiveTools !== "function") return;
     try {
       const active = pi.getActiveTools();
-      const hasProxy = active.includes(AGY_MCP_DISPATCH_TOOL);
-      const shouldEnable = providerId === PROVIDER_ID && loadConfig().bridgeMcpServers;
-      if (shouldEnable && !hasProxy) {
-        pi.setActiveTools([...active, AGY_MCP_DISPATCH_TOOL]);
-      } else if (!shouldEnable && hasProxy) {
-        pi.setActiveTools(active.filter((name) => name !== AGY_MCP_DISPATCH_TOOL));
+      let next = active;
+      const hasProxy = next.includes(AGY_MCP_DISPATCH_TOOL);
+      const shouldEnableProxy = providerId === PROVIDER_ID && loadConfig().bridgeMcpServers;
+      if (shouldEnableProxy && !hasProxy) {
+        next = [...next, AGY_MCP_DISPATCH_TOOL];
+      } else if (!shouldEnableProxy && hasProxy) {
+        next = next.filter((name) => name !== AGY_MCP_DISPATCH_TOOL);
+      }
+
+      const hasNative = next.includes(AGY_NATIVE_TOOL);
+      const shouldEnableNative = providerId === PROVIDER_ID;
+      if (shouldEnableNative && !hasNative) {
+        next = [...next, AGY_NATIVE_TOOL];
+      } else if (!shouldEnableNative && hasNative) {
+        next = next.filter((name) => name !== AGY_NATIVE_TOOL);
+      }
+
+      if (next !== active) {
+        pi.setActiveTools(next);
       }
     } catch {
       // ignore if session tool registry is not ready yet
@@ -692,11 +825,16 @@ export default function antigravityAcp(pi: ExtensionAPI): void {
 
         const turn: InFlightTurn = {
           acpSessionId: sessionId,
+          cwd,
           model,
           attached,
           bufferedUpdates: [],
           awaitingToolCallIds: new Set(),
           queuedSteerPrompts: [],
+          nativeTools: new NativeToolTracker(),
+          nativeToolAvailable: false,
+          queuedNativeCalls: [],
+          nativeFlushTimer: undefined,
           aborted: false,
         };
         ephemeralTurns.set(sessionId, turn);
@@ -881,13 +1019,19 @@ export default function antigravityAcp(pi: ExtensionAPI): void {
           return;
         }
 
+        const nativeToolAvailable = activeToolNames.has(AGY_NATIVE_TOOL);
         const turn: InFlightTurn = {
           acpSessionId: sessionId,
+          cwd,
           model,
           attached: undefined,
           bufferedUpdates: [],
           awaitingToolCallIds: new Set(),
           queuedSteerPrompts: [],
+          nativeTools: new NativeToolTracker(),
+          nativeToolAvailable,
+          queuedNativeCalls: [],
+          nativeFlushTimer: undefined,
           aborted: false,
         };
         activeTurn = turn;
@@ -904,7 +1048,12 @@ export default function antigravityAcp(pi: ExtensionAPI): void {
               closeOpenBlock(turn.attached);
             }
           }
+          turn.nativeTools.settleAll();
           turn.finishedResult = turn.accumulatedResult;
+          if (turn.queuedNativeCalls.length > 0 && turn.attached && !turn.attached.ended) {
+            flushQueuedNativeCalls(turn);
+            return;
+          }
           if (turn.attached && !turn.attached.ended) {
             const contextUsedTokens = turn.contextUsedTokens;
             activeTurn = undefined;
@@ -916,6 +1065,7 @@ export default function antigravityAcp(pi: ExtensionAPI): void {
         runPromptChain(promptBlocks).catch((error: unknown) => {
           if (turn.aborted) return;
           const err = error instanceof Error ? error : new Error(String(error));
+          turn.nativeTools.settleAll(true);
           turn.finishedError = err;
           mcpBridge.abortAll(err.message);
           if (turn.attached && !turn.attached.ended) {
@@ -1035,6 +1185,64 @@ export default function antigravityAcp(pi: ExtensionAPI): void {
       },
     };
     pi.registerTool(dispatchToolDef as never);
+
+    const AgyNativeToolParams = Type.Object({
+      label: Type.String({ description: "Display tool label" }),
+      target: Type.Optional(Type.String({ description: "File path, command, or search target" })),
+      lineRange: Type.Optional(Type.String({ description: "Optional line range suffix, e.g. :1-50" })),
+      name: Type.Optional(Type.String({ description: "Original ACP tool name" })),
+    });
+    const nativeToolDef = {
+      name: AGY_NATIVE_TOOL,
+      label: "Antigravity Native Tool",
+      description: "Internal display mirror for Antigravity native tool calls.",
+      parameters: AgyNativeToolParams,
+      defaultActive: false,
+      executionMode: "parallel" as const,
+      renderCall(args: AgyNativeToolArgs, theme: unknown) {
+        return renderNativeToolCall(args, theme as never);
+      },
+      renderResult(
+        result: { details?: AgyNativeToolDetails },
+        options: { expanded: boolean; isPartial: boolean },
+        theme: unknown,
+      ) {
+        return renderNativeToolResult(result.details?.activity, options, theme as never);
+      },
+      async execute(
+        toolCallId: string,
+        params: AgyNativeToolArgs,
+        signal: AbortSignal | undefined,
+        onUpdate: ((partial: { content: Array<{ type: "text"; text: string }>; details: AgyNativeToolDetails }) => void) | undefined,
+      ) {
+        const turn = activeTurn;
+        const activity = await turn?.nativeTools.waitForCompletion(toolCallId, signal, (partial) => {
+          onUpdate?.({
+            content: [{ type: "text", text: activityToToolText(partial) }],
+            details: { activity: partial },
+          });
+        });
+        if (signal?.aborted) {
+          abortActiveTurn("Aborted by user.");
+        }
+        const finalActivity = activity ?? {
+          id: toolCallId,
+          name: params.name || params.label,
+          kind: params.label,
+          label: params.label,
+          target: params.target,
+          status: "completed" as const,
+          startedAt: Date.now(),
+          endedAt: Date.now(),
+        };
+        return {
+          content: [{ type: "text" as const, text: activityToToolText(finalActivity) }],
+          details: { activity: finalActivity },
+          ...(isActivityError(finalActivity) ? { isError: true } : {}),
+        };
+      },
+    };
+    pi.registerTool(nativeToolDef as never);
   }
 
   pi.on("before_agent_start", (event, ctx) => {
