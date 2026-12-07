@@ -99,6 +99,10 @@ interface InFlightTurn {
   bufferedUpdates: AcpSessionUpdateEvent[];
   awaitingToolCallIds: Set<string>;
   queuedSteerPrompts: AcpPromptBlock[][];
+  promptRunning: boolean;
+  steeringCancelInFlight: boolean;
+  pendingMcpAcksBeforeSteerCancel: number;
+  steerCancelTimer: ReturnType<typeof setTimeout> | undefined;
   nativeTools: NativeToolTracker;
   nativeToolAvailable: boolean;
   queuedNativeCalls: PendingPiToolCall[];
@@ -216,6 +220,41 @@ export default function antigravityAcp(pi: ExtensionAPI): void {
     if (turn.nativeFlushTimer) {
       clearTimeout(turn.nativeFlushTimer);
       turn.nativeFlushTimer = undefined;
+    }
+  }
+
+  function clearSteerCancelTimer(turn: InFlightTurn): void {
+    if (turn.steerCancelTimer) {
+      clearTimeout(turn.steerCancelTimer);
+      turn.steerCancelTimer = undefined;
+    }
+  }
+
+  function triggerSteerCancelNow(turn: InFlightTurn): void {
+    clearSteerCancelTimer(turn);
+    turn.pendingMcpAcksBeforeSteerCancel = 0;
+    if (activeTurn !== turn || turn.aborted || !turn.promptRunning) return;
+    acp.cancel(turn.acpSessionId);
+  }
+
+  function interruptForSteer(turn: InFlightTurn, resolvedMcpCount: number): void {
+    clearNativeFlushTimer(turn);
+    turn.bufferedUpdates = [];
+    turn.queuedNativeCalls = [];
+    turn.nativeTools.settleAll(true);
+    clearActivityUi();
+    mcpBridge.abortAll("Interrupted by user steer.");
+    turn.steeringCancelInFlight = true;
+    if (resolvedMcpCount > 0) {
+      // Let AGY receive and record the just-resolved bridged MCP tool result(s)
+      // over loopback HTTP before cancelling the remainder of the in-flight prompt.
+      turn.pendingMcpAcksBeforeSteerCancel = resolvedMcpCount;
+      clearSteerCancelTimer(turn);
+      turn.steerCancelTimer = setTimeout(() => {
+        triggerSteerCancelNow(turn);
+      }, 250);
+    } else {
+      triggerSteerCancelNow(turn);
     }
   }
 
@@ -415,6 +454,30 @@ export default function antigravityAcp(pi: ExtensionAPI): void {
     if (u.sessionUpdate === "usage_update") {
       if (typeof u.used === "number" && Number.isFinite(u.used) && u.used > 0) {
         turn.contextUsedTokens = u.used;
+      }
+      return;
+    }
+
+    if (turn.steeringCancelInFlight) {
+      if (turn.pendingMcpAcksBeforeSteerCancel > 0) {
+        const name = typeof u.name === "string" ? u.name : "";
+        if (
+          u.sessionUpdate === "tool_call_update" &&
+          name &&
+          mcpBridge.isBridgeToolName(name) &&
+          (u.status === "completed" || u.status === "failed")
+        ) {
+          turn.pendingMcpAcksBeforeSteerCancel--;
+          if (turn.pendingMcpAcksBeforeSteerCancel <= 0) {
+            triggerSteerCancelNow(turn);
+          }
+        } else if (
+          u.sessionUpdate === "agent_message_chunk" ||
+          u.sessionUpdate === "agent_thought_chunk" ||
+          (u.sessionUpdate === "tool_call" && (!name || !mcpBridge.isBridgeToolName(name)))
+        ) {
+          triggerSteerCancelNow(turn);
+        }
       }
       return;
     }
@@ -627,6 +690,10 @@ export default function antigravityAcp(pi: ExtensionAPI): void {
     const turn = activeTurn;
     if (!turn) return;
     turn.aborted = true;
+    turn.promptRunning = false;
+    turn.steeringCancelInFlight = false;
+    turn.pendingMcpAcksBeforeSteerCancel = 0;
+    clearSteerCancelTimer(turn);
     activeTurn = undefined;
     clearNativeFlushTimer(turn);
     turn.queuedNativeCalls = [];
@@ -689,6 +756,11 @@ export default function antigravityAcp(pi: ExtensionAPI): void {
 
     mcpBridge.setBatchListener((batch) => {
       if (activeTurn !== turn || turn.aborted) return;
+      if (turn.steeringCancelInFlight) {
+        triggerSteerCancelNow(turn);
+        mcpBridge.abortAll("Interrupted by user steer.");
+        return;
+      }
       clearNativeFlushTimer(turn);
       const combined =
         turn.queuedNativeCalls.length > 0 ? [...turn.queuedNativeCalls.splice(0), ...batch] : batch;
@@ -831,6 +903,10 @@ export default function antigravityAcp(pi: ExtensionAPI): void {
           bufferedUpdates: [],
           awaitingToolCallIds: new Set(),
           queuedSteerPrompts: [],
+          promptRunning: false,
+          steeringCancelInFlight: false,
+          pendingMcpAcksBeforeSteerCancel: 0,
+          steerCancelTimer: undefined,
           nativeTools: new NativeToolTracker(),
           nativeToolAvailable: false,
           queuedNativeCalls: [],
@@ -870,6 +946,67 @@ export default function antigravityAcp(pi: ExtensionAPI): void {
     return stream;
   }
 
+  function startPromptChain(turn: InFlightTurn, initialBlocks: AcpPromptBlock[]): void {
+    turn.promptRunning = true;
+    turn.finishedResult = undefined;
+    turn.finishedError = undefined;
+
+    const run = async () => {
+      let nextBlocks: AcpPromptBlock[] | undefined = initialBlocks;
+      while (nextBlocks) {
+        let result: AcpPromptResult | undefined;
+        try {
+          result = await acp.prompt(turn.acpSessionId, nextBlocks);
+        } catch (err) {
+          if (!turn.steeringCancelInFlight || turn.aborted) {
+            throw err;
+          }
+        }
+        if (turn.aborted) return;
+        clearSteerCancelTimer(turn);
+        turn.pendingMcpAcksBeforeSteerCancel = 0;
+        turn.steeringCancelInFlight = false;
+        if (result) {
+          turn.accumulatedResult = mergePromptResults(turn.accumulatedResult, result);
+        }
+        nextBlocks = turn.queuedSteerPrompts.shift();
+        if (nextBlocks && turn.attached && !turn.attached.ended) {
+          closeOpenBlock(turn.attached);
+        }
+      }
+      turn.promptRunning = false;
+      turn.nativeTools.settleAll();
+      turn.finishedResult = turn.accumulatedResult;
+      if (turn.queuedNativeCalls.length > 0 && turn.attached && !turn.attached.ended) {
+        flushQueuedNativeCalls(turn);
+        return;
+      }
+      if (turn.attached && !turn.attached.ended) {
+        const contextUsedTokens = turn.contextUsedTokens;
+        activeTurn = undefined;
+        mcpBridge.setBatchListener(undefined);
+        finishStreamSuccess(turn.attached, turn.finishedResult, contextUsedTokens);
+      }
+    };
+
+    run().catch((error: unknown) => {
+      turn.promptRunning = false;
+      clearSteerCancelTimer(turn);
+      turn.pendingMcpAcksBeforeSteerCancel = 0;
+      turn.steeringCancelInFlight = false;
+      if (turn.aborted) return;
+      const err = error instanceof Error ? error : new Error(String(error));
+      turn.nativeTools.settleAll(true);
+      turn.finishedError = err;
+      mcpBridge.abortAll(err.message);
+      if (turn.attached && !turn.attached.ended) {
+        activeTurn = undefined;
+        mcpBridge.setBatchListener(undefined);
+        finishStreamError(turn.attached, "error", err.message);
+      }
+    });
+  }
+
   function streamSimple(
     model: Model<Api>,
     context: Context,
@@ -895,11 +1032,26 @@ export default function antigravityAcp(pi: ExtensionAPI): void {
       for (const r of continuation.toolResults) {
         turn.awaitingToolCallIds.delete(r.toolCallId);
       }
+      const resolvedMcpCount = mcpBridge.resolveToolResults(continuation.toolResults);
       if (continuation.steerMessages.length > 0) {
-        turn.queuedSteerPrompts.push(userMessagesToAcpPrompt(continuation.steerMessages));
+        const steerBlocks = userMessagesToAcpPrompt(continuation.steerMessages);
+        if (turn.promptRunning) {
+          turn.queuedSteerPrompts.push(steerBlocks);
+          interruptForSteer(turn, resolvedMcpCount);
+          attachStreamToTurn(turn, stream, partial, options?.signal);
+        } else {
+          clearNativeFlushTimer(turn);
+          turn.bufferedUpdates = [];
+          turn.queuedNativeCalls = [];
+          turn.nativeTools.settleAll(true);
+          turn.finishedResult = undefined;
+          turn.finishedError = undefined;
+          attachStreamToTurn(turn, stream, partial, options?.signal);
+          startPromptChain(turn, steerBlocks);
+        }
+        return stream;
       }
       attachStreamToTurn(turn, stream, partial, options?.signal);
-      mcpBridge.resolveToolResults(continuation.toolResults);
       return stream;
     }
 
@@ -1028,6 +1180,10 @@ export default function antigravityAcp(pi: ExtensionAPI): void {
           bufferedUpdates: [],
           awaitingToolCallIds: new Set(),
           queuedSteerPrompts: [],
+          promptRunning: false,
+          steeringCancelInFlight: false,
+          pendingMcpAcksBeforeSteerCancel: 0,
+          steerCancelTimer: undefined,
           nativeTools: new NativeToolTracker(),
           nativeToolAvailable,
           queuedNativeCalls: [],
@@ -1036,44 +1192,7 @@ export default function antigravityAcp(pi: ExtensionAPI): void {
         };
         activeTurn = turn;
         attachStreamToTurn(turn, stream, partial, options?.signal);
-
-        const runPromptChain = async (initialBlocks: AcpPromptBlock[]) => {
-          let nextBlocks: AcpPromptBlock[] | undefined = initialBlocks;
-          while (nextBlocks) {
-            const result = await acp.prompt(sessionId, nextBlocks);
-            if (turn.aborted) return;
-            turn.accumulatedResult = mergePromptResults(turn.accumulatedResult, result);
-            nextBlocks = turn.queuedSteerPrompts.shift();
-            if (nextBlocks && turn.attached && !turn.attached.ended) {
-              closeOpenBlock(turn.attached);
-            }
-          }
-          turn.nativeTools.settleAll();
-          turn.finishedResult = turn.accumulatedResult;
-          if (turn.queuedNativeCalls.length > 0 && turn.attached && !turn.attached.ended) {
-            flushQueuedNativeCalls(turn);
-            return;
-          }
-          if (turn.attached && !turn.attached.ended) {
-            const contextUsedTokens = turn.contextUsedTokens;
-            activeTurn = undefined;
-            mcpBridge.setBatchListener(undefined);
-            finishStreamSuccess(turn.attached, turn.finishedResult, contextUsedTokens);
-          }
-        };
-
-        runPromptChain(promptBlocks).catch((error: unknown) => {
-          if (turn.aborted) return;
-          const err = error instanceof Error ? error : new Error(String(error));
-          turn.nativeTools.settleAll(true);
-          turn.finishedError = err;
-          mcpBridge.abortAll(err.message);
-          if (turn.attached && !turn.attached.ended) {
-            activeTurn = undefined;
-            mcpBridge.setBatchListener(undefined);
-            finishStreamError(turn.attached, "error", err.message);
-          }
-        });
+        startPromptChain(turn, promptBlocks);
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         finishStreamError(
