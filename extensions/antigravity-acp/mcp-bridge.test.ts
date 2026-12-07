@@ -4,6 +4,7 @@ import { Type } from "typebox";
 import antigravityAcp from "../antigravity-acp.ts";
 import {
   AGY_MCP_DISPATCH_TOOL,
+  AGY_NATIVE_TOOL,
   DEFAULT_EXCLUDED_PI_TOOLS,
   filterBridgedTools,
   type AntigravityAcpConfig,
@@ -313,7 +314,12 @@ describe("antigravity-acp MCP tool bridge", () => {
     } as never);
 
     expect(registeredTools.map((t) => ({ name: t.name, defaultActive: t.defaultActive }))).toEqual(
-      providers.length > 0 ? [{ name: AGY_MCP_DISPATCH_TOOL, defaultActive: false }] : [],
+      providers.length > 0
+        ? [
+            { name: AGY_MCP_DISPATCH_TOOL, defaultActive: false },
+            { name: AGY_NATIVE_TOOL, defaultActive: false },
+          ]
+        : [],
     );
     if (providers.length > 0) {
       expect(providers).toEqual(["agy"]);
