@@ -253,6 +253,24 @@ describe("antigravity-acp MCP tool bridge", () => {
       expect(configs.map((c) => c.name)).toEqual(["pi-tools", "alpaca-paper", "openobserve"]);
       expect(bridge.isBridgeToolName("mcp_alpaca-paper_get_account")).toBe(true);
       expect(bridge.isBridgeToolName("mcp_unknown_foo")).toBe(false);
+      expect(
+        bridge.isBridgeToolCall({
+          name: "call_mcp_tool",
+          rawInput: { ServerName: "pi-tools", ToolName: "pr_subscribe" },
+        }),
+      ).toBe(true);
+      expect(
+        bridge.isBridgeToolCall({
+          name: "call_mcp_tool",
+          args: { ServerName: "alpaca-paper", ToolName: "get_account" },
+        }),
+      ).toBe(true);
+      expect(
+        bridge.isBridgeToolCall({
+          name: "call_mcp_tool",
+          rawInput: { ServerName: "unbridged-server", ToolName: "foo" },
+        }),
+      ).toBe(false);
       expect(bridge.isAllowedProxyTool("mcp__alpaca_paper__get_account")).toBe(true);
       expect(bridge.isAllowedProxyTool("mcp__openobserve__query")).toBe(false);
       expect(bridge.isAllowedProxyTool("bash")).toBe(false);
@@ -292,6 +310,56 @@ describe("antigravity-acp MCP tool bridge", () => {
           toolName: AGY_MCP_DISPATCH_TOOL,
           args: { tool: "mcp__alpaca_paper__get_account", arguments: {} },
         },
+      ]);
+    } finally {
+      await bridge.close();
+    }
+  });
+
+  test("retains queued tool calls while batch listener is detached or requeued", async () => {
+    const bridge = new PiMcpToolBridge();
+    try {
+      bridge.setTools([
+        { name: "pr_subscriptions", description: "List", parameters: Type.Object({}) },
+      ]);
+      const { url, token } = await bridge.ensureStarted();
+
+      // Call arrives while listener is detached (e.g. Pi is running a native tool).
+      const pendingRes = mcpPost(url, token, {
+        method: "tools/call",
+        params: { name: "pr_subscriptions", arguments: {} },
+      });
+
+      await new Promise((r) => setTimeout(r, 40));
+
+      // First listener simulates an unattached stream and requeues; second resolves.
+      let requeued = false;
+      bridge.setBatchListener((batch) => {
+        if (!requeued) {
+          requeued = true;
+          bridge.setBatchListener(undefined);
+          bridge.requeueCalls(batch);
+          setTimeout(() => {
+            bridge.setBatchListener((retryBatch) => {
+              bridge.resolveToolResults(
+                retryBatch.map((call) => ({
+                  role: "toolResult",
+                  toolCallId: call.toolCallId,
+                  toolName: call.toolName,
+                  content: [{ type: "text", text: "delivered-after-reattach" }],
+                  isError: false,
+                  timestamp: Date.now(),
+                })),
+              );
+            });
+          }, 10);
+        }
+      });
+
+      const res = await pendingRes;
+      expect(res.status).toBe(200);
+      expect(res.payload.result.content).toEqual([
+        { type: "text", text: "delivered-after-reattach" },
       ]);
     } finally {
       await bridge.close();
