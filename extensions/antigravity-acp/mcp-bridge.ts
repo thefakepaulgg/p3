@@ -132,6 +132,26 @@ export function collectPiMcpServers(
   return { servers, bridgedPiToolNames };
 }
 
+export interface AcpToolCallLike {
+  name?: string;
+  title?: string;
+  args?: Record<string, unknown>;
+  rawInput?: Record<string, unknown>;
+}
+
+export function extractMcpServerName(toolCall: AcpToolCallLike): string | undefined {
+  for (const source of [toolCall.args, toolCall.rawInput]) {
+    if (!source || typeof source !== "object") continue;
+    for (const key of ["ServerName", "serverName", "server_name", "server"]) {
+      const val = source[key];
+      if (typeof val === "string" && val.trim().length > 0) {
+        return val.trim();
+      }
+    }
+  }
+  return undefined;
+}
+
 export interface PendingPiToolCall {
   toolCallId: string;
   toolName: string;
@@ -262,9 +282,24 @@ export class PiMcpToolBridge {
   isBridgeToolName(acpToolName: string): boolean {
     if (acpToolName.startsWith(MCP_TOOL_PREFIX)) return true;
     for (const serverName of this.servers.keys()) {
-      if (acpToolName.startsWith(`mcp_${serverName}_`)) return true;
+      if (
+        acpToolName.startsWith(`mcp_${serverName}_`) ||
+        acpToolName.startsWith(`${serverName}/`) ||
+        acpToolName.startsWith(`${serverName}:`) ||
+        acpToolName.startsWith(`${serverName}__`)
+      ) {
+        return true;
+      }
     }
     return false;
+  }
+
+  isBridgeToolCall(toolCall: AcpToolCallLike): boolean {
+    if (typeof toolCall.name === "string" && toolCall.name && this.isBridgeToolName(toolCall.name)) {
+      return true;
+    }
+    const serverName = extractMcpServerName(toolCall);
+    return Boolean(serverName && this.servers.has(serverName));
   }
 
   isAllowedProxyTool(piToolName: string): boolean {
@@ -317,7 +352,33 @@ export class PiMcpToolBridge {
 
   setBatchListener(listener: ((batch: PendingPiToolCall[]) => void) | undefined): void {
     this.batchListener = listener;
-    if (listener && this.queuedForDispatch.length > 0 && !this.flushTimer) {
+    if (!listener) {
+      if (this.flushTimer) {
+        clearTimeout(this.flushTimer);
+        this.flushTimer = undefined;
+      }
+      return;
+    }
+    if (this.queuedForDispatch.length > 0 && !this.flushTimer) {
+      this.scheduleFlush();
+    }
+  }
+
+  drainQueuedCalls(): PendingPiToolCall[] {
+    if (this.flushTimer) {
+      clearTimeout(this.flushTimer);
+      this.flushTimer = undefined;
+    }
+    if (this.queuedForDispatch.length === 0) return [];
+    const batch = this.queuedForDispatch;
+    this.queuedForDispatch = [];
+    return batch;
+  }
+
+  requeueCalls(batch: readonly PendingPiToolCall[]): void {
+    if (batch.length === 0) return;
+    this.queuedForDispatch = [...batch, ...this.queuedForDispatch];
+    if (this.batchListener && !this.flushTimer) {
       this.scheduleFlush();
     }
   }

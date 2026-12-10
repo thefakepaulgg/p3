@@ -50,6 +50,7 @@ import {
 import {
   PiMcpToolBridge,
   collectPiMcpServers,
+  extractMcpServerName,
   type PendingPiToolCall,
   type PiRegisteredToolInfo,
 } from "./antigravity-acp/mcp-bridge.ts";
@@ -98,6 +99,7 @@ interface InFlightTurn {
   attached: AttachedStream | undefined;
   bufferedUpdates: AcpSessionUpdateEvent[];
   awaitingToolCallIds: Set<string>;
+  bridgedToolCallIds: Set<string>;
   queuedSteerPrompts: AcpPromptBlock[][];
   promptRunning: boolean;
   steeringCancelInFlight: boolean;
@@ -262,8 +264,10 @@ export default function antigravityAcp(pi: ExtensionAPI): void {
     clearNativeFlushTimer(turn);
     if (turn.queuedNativeCalls.length === 0) return;
     if (!turn.attached || turn.attached.ended) return;
-    const batch = turn.queuedNativeCalls.splice(0);
-    yieldToolBatchToPi(turn, batch);
+    const nativeBatch = turn.queuedNativeCalls.splice(0);
+    const mcpBatch = mcpBridge.drainQueuedCalls();
+    const combined = mcpBatch.length > 0 ? [...nativeBatch, ...mcpBatch] : nativeBatch;
+    yieldToolBatchToPi(turn, combined);
   }
 
   function scheduleNativeFlush(turn: InFlightTurn): void {
@@ -390,13 +394,14 @@ export default function antigravityAcp(pi: ExtensionAPI): void {
     clearActivityUi();
   }
 
-  function yieldToolBatchToPi(turn: InFlightTurn, batch: PendingPiToolCall[]): void {
+  function yieldToolBatchToPi(turn: InFlightTurn, batch: PendingPiToolCall[]): boolean {
     const attached = turn.attached;
-    if (!attached || attached.ended) return;
+    if (!attached || attached.ended) return false;
     attached.ended = true;
     attached.abortCleanup?.();
     attached.abortCleanup = undefined;
     turn.attached = undefined;
+    mcpBridge.setBatchListener(undefined);
 
     closeOpenBlock(attached);
     for (const call of batch) {
@@ -435,6 +440,23 @@ export default function antigravityAcp(pi: ExtensionAPI): void {
       message: attached.partial,
     });
     attached.stream.end();
+    return true;
+  }
+
+  function isBridgedToolUpdate(
+    turn: InFlightTurn,
+    u: AcpSessionUpdateEvent["update"],
+  ): boolean {
+    if (u.toolCallId && turn.bridgedToolCallIds.has(u.toolCallId)) {
+      return true;
+    }
+    if (mcpBridge.isBridgeToolCall(u)) {
+      if (u.toolCallId) {
+        turn.bridgedToolCallIds.add(u.toolCallId);
+      }
+      return true;
+    }
+    return false;
   }
 
   function applySessionUpdate(
@@ -460,11 +482,10 @@ export default function antigravityAcp(pi: ExtensionAPI): void {
 
     if (turn.steeringCancelInFlight) {
       if (turn.pendingMcpAcksBeforeSteerCancel > 0) {
-        const name = typeof u.name === "string" ? u.name : "";
+        const isBridge = isBridgedToolUpdate(turn, u);
         if (
           u.sessionUpdate === "tool_call_update" &&
-          name &&
-          mcpBridge.isBridgeToolName(name) &&
+          isBridge &&
           (u.status === "completed" || u.status === "failed")
         ) {
           turn.pendingMcpAcksBeforeSteerCancel--;
@@ -474,7 +495,7 @@ export default function antigravityAcp(pi: ExtensionAPI): void {
         } else if (
           u.sessionUpdate === "agent_message_chunk" ||
           u.sessionUpdate === "agent_thought_chunk" ||
-          (u.sessionUpdate === "tool_call" && (!name || !mcpBridge.isBridgeToolName(name)))
+          (u.sessionUpdate === "tool_call" && !isBridge)
         ) {
           triggerSteerCancelNow(turn);
         }
@@ -484,8 +505,9 @@ export default function antigravityAcp(pi: ExtensionAPI): void {
 
     if (u.sessionUpdate === "tool_call" || u.sessionUpdate === "tool_call_update") {
       if (isEphemeral) return;
+      if (isBridgedToolUpdate(turn, u)) return;
       const name = typeof u.name === "string" ? u.name : "";
-      if (name && mcpBridge.isBridgeToolName(name)) return;
+      if (name === "call_mcp_tool" && !extractMcpServerName(u)) return;
       if (!name && !u.toolCallId) return;
 
       const { activity, isNew } = fromReplay
@@ -588,7 +610,7 @@ export default function antigravityAcp(pi: ExtensionAPI): void {
 
     // Always allow our own Pi MCP bridge calls inside ACP because Pi runs its own
     // native tool_call permission hooks when executing the tool.
-    if (mcpBridge.isBridgeToolName(toolName) && allowOpt) {
+    if (req.toolCall && mcpBridge.isBridgeToolCall(req.toolCall) && allowOpt) {
       return { outcome: { outcome: "selected", optionId: allowOpt.optionId } };
     }
 
@@ -766,18 +788,25 @@ export default function antigravityAcp(pi: ExtensionAPI): void {
       flushQueuedNativeCalls(turn);
     }
 
-    mcpBridge.setBatchListener((batch) => {
-      if (activeTurn !== turn || turn.aborted) return;
-      if (turn.steeringCancelInFlight) {
-        triggerSteerCancelNow(turn);
-        mcpBridge.abortAll("Interrupted by user steer.");
-        return;
-      }
-      clearNativeFlushTimer(turn);
-      const combined =
-        turn.queuedNativeCalls.length > 0 ? [...turn.queuedNativeCalls.splice(0), ...batch] : batch;
-      yieldToolBatchToPi(turn, combined);
-    });
+    if (turn.attached === attached && !attached.ended) {
+      mcpBridge.setBatchListener((batch) => {
+        if (activeTurn !== turn || turn.aborted) return;
+        if (turn.steeringCancelInFlight) {
+          triggerSteerCancelNow(turn);
+          mcpBridge.abortAll("Interrupted by user steer.");
+          return;
+        }
+        clearNativeFlushTimer(turn);
+        const nativeCalls = turn.queuedNativeCalls.splice(0);
+        const combined = nativeCalls.length > 0 ? [...nativeCalls, ...batch] : batch;
+        if (!yieldToolBatchToPi(turn, combined)) {
+          if (nativeCalls.length > 0) {
+            turn.queuedNativeCalls.unshift(...nativeCalls);
+          }
+          mcpBridge.requeueCalls(batch);
+        }
+      });
+    }
 
     if (turn.attached === attached && !attached.ended) {
       if (turn.finishedError) {
@@ -914,6 +943,7 @@ export default function antigravityAcp(pi: ExtensionAPI): void {
           attached,
           bufferedUpdates: [],
           awaitingToolCallIds: new Set(),
+          bridgedToolCallIds: new Set(),
           queuedSteerPrompts: [],
           promptRunning: false,
           steeringCancelInFlight: false,
@@ -1192,6 +1222,7 @@ export default function antigravityAcp(pi: ExtensionAPI): void {
           attached: undefined,
           bufferedUpdates: [],
           awaitingToolCallIds: new Set(),
+          bridgedToolCallIds: new Set(),
           queuedSteerPrompts: [],
           promptRunning: false,
           steeringCancelInFlight: false,
